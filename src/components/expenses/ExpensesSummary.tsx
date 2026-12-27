@@ -20,6 +20,17 @@ interface ExpensesSummaryProps {
 
 const featuredCardClass = "rounded-[20px] shadow-[0_8px_24px_rgba(0,0,0,0.08),0_-8px_24px_rgba(0,0,0,0.08),0_2px_6px_rgba(0,0,0,0.04)] -translate-y-0.5 border-none overflow-hidden bg-card transition-all duration-300 relative z-10";
 
+// `bg-muted` is almost the same shade as the card and the page, so the bars need a stronger one.
+const barClass = "bg-foreground/10";
+
+/** Placeholders as tall as the amounts they stand for, so the card keeps its size while loading. */
+const LargeAmountSkeleton = () => (
+    <div className="flex h-8 items-center sm:h-9">
+        <Skeleton className={cn(barClass, "h-6 w-36")} />
+    </div>
+);
+const SmallAmountSkeleton = () => <Skeleton className={cn(barClass, "h-3.5 w-20")} />;
+
 export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount, serverTotals }: ExpensesSummaryProps) {
     const currencySymbol = getCurrencySymbol(currency);
 
@@ -67,20 +78,20 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
         );
     }
 
-    if (isLoading || (serverTotals && !serverTotals.totals)) {
-        return <Skeleton className="h-32 w-full rounded-[20px]" />;
-    }
+    const isTotalsPending = isLoading || (!!serverTotals && !serverTotals.totals);
 
     const renderNormalSummary = () => (
         <div className="flex justify-between items-center">
             <div className="space-y-0.5">
                 <p className="text-[9px] font-bold uppercase tracking-widest text-muted-foreground/60">Net Balance</p>
-                <p className={cn(
-                    "text-2xl sm:text-3xl font-bold tracking-tight",
-                    summary.netFlow >= 0 ? "text-primary" : "text-destructive"
-                )}>
-                    {currencySymbol}{formatAmount(summary.netFlow)}
-                </p>
+                {isTotalsPending ? <LargeAmountSkeleton /> : (
+                    <p className={cn(
+                        "text-2xl sm:text-3xl font-bold tracking-tight",
+                        summary.netFlow >= 0 ? "text-primary" : "text-destructive"
+                    )}>
+                        {currencySymbol}{formatAmount(summary.netFlow)}
+                    </p>
+                )}
             </div>
             
             <div className="flex flex-col gap-1.5">
@@ -91,9 +102,11 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
                             <ArrowUpRight className="h-2.5 w-2.5 text-primary" />
                             <span className="text-[9px] font-bold text-primary uppercase tracking-widest">IN:</span>
                         </div>
-                        <span className="text-sm font-bold text-primary leading-none tabular-nums">
-                            {currencySymbol}{formatAmount(summary.totalIn)}
-                        </span>
+                        {isTotalsPending ? <SmallAmountSkeleton /> : (
+                            <span className="text-sm font-bold text-primary leading-none tabular-nums">
+                                {currencySymbol}{formatAmount(summary.totalIn)}
+                            </span>
+                        )}
                     </div>
                 </div>
 
@@ -104,9 +117,11 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
                             <ArrowDownRight className="h-2.5 w-2.5 text-destructive" />
                             <span className="text-[9px] font-bold text-destructive uppercase tracking-widest">OUT:</span>
                         </div>
-                        <span className="text-sm font-bold text-destructive leading-none tabular-nums">
-                            {currencySymbol}{formatAmount(summary.totalOut)}
-                        </span>
+                        {isTotalsPending ? <SmallAmountSkeleton /> : (
+                            <span className="text-sm font-bold text-destructive leading-none tabular-nums">
+                                {currencySymbol}{formatAmount(summary.totalOut)}
+                            </span>
+                        )}
                     </div>
                 </div>
             </div>
@@ -123,12 +138,14 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
             <div className="flex justify-between items-center">
                 <div className="space-y-0.5">
                     <p className="text-[9px] font-bold uppercase tracking-widest text-muted-foreground/60">Outstanding</p>
-                    <p className={cn(
-                        "text-2xl sm:text-3xl font-bold tracking-tight",
-                        isPositive ? "text-destructive" : "text-primary"
-                    )}>
-                        {currencySymbol}{formatAmount(Math.abs(outstanding))}
-                    </p>
+                    {isLoading ? <LargeAmountSkeleton /> : (
+                        <p className={cn(
+                            "text-2xl sm:text-3xl font-bold tracking-tight",
+                            isPositive ? "text-destructive" : "text-primary"
+                        )}>
+                            {currencySymbol}{formatAmount(Math.abs(outstanding))}
+                        </p>
+                    )}
                     <p className="text-[9px] font-bold text-muted-foreground/40 uppercase tracking-widest">
                         {creditCardSummary.utilization.toFixed(1)}% Used
                     </p>
@@ -142,9 +159,11 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
                                 <ArrowUpRight className="h-2.5 w-2.5 text-primary" />
                                 <span className="text-[9px] font-bold text-primary uppercase tracking-widest">IN:</span>
                             </div>
-                            <span className="text-sm font-bold text-primary leading-none tabular-nums">
-                                {currencySymbol}{formatAmount(summary.totalIn)}
-                            </span>
+                            {isTotalsPending ? <SmallAmountSkeleton /> : (
+                                <span className="text-sm font-bold text-primary leading-none tabular-nums">
+                                    {currencySymbol}{formatAmount(summary.totalIn)}
+                                </span>
+                            )}
                         </div>
                     </div>
 
@@ -155,15 +174,19 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
                                 <ArrowDownRight className="h-2.5 w-2.5 text-destructive" />
                                 <span className="text-[9px] font-bold text-destructive uppercase tracking-widest">OUT:</span>
                             </div>
-                            <span className="text-sm font-bold text-destructive leading-none tabular-nums">
-                                {currencySymbol}{formatAmount(summary.totalOut)}
-                            </span>
+                            {isTotalsPending ? <SmallAmountSkeleton /> : (
+                                <span className="text-sm font-bold text-destructive leading-none tabular-nums">
+                                    {currencySymbol}{formatAmount(summary.totalOut)}
+                                </span>
+                            )}
                         </div>
                     </div>
                     
                     <div className="flex items-center justify-end gap-1.5 opacity-50 border-t border-border/30 pt-1">
                         <span className="text-[8px] font-bold text-muted-foreground uppercase tracking-widest">LIMIT:</span>
-                        <span className="text-[11px] font-bold text-muted-foreground tabular-nums">{currencySymbol}{formatAmount(creditCardSummary.limit || 0)}</span>
+                        {isLoading ? <Skeleton className={cn(barClass, "h-[11px] w-14")} /> : (
+                            <span className="text-[11px] font-bold text-muted-foreground tabular-nums">{currencySymbol}{formatAmount(creditCardSummary.limit || 0)}</span>
+                        )}
                     </div>
                 </div>
             </div>
@@ -171,8 +194,8 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
     };
 
     return (
-        <Card className={featuredCardClass}>
-            <CardContent className={cn("p-6 transition-opacity", serverTotals?.status === 'refreshing' && "opacity-50")}>
+        <Card className={featuredCardClass} aria-busy={isTotalsPending}>
+            <CardContent className={cn("p-6 transition-opacity", !isTotalsPending && serverTotals?.status === 'refreshing' && "opacity-50")}>
                 {creditCardSummary ? renderCreditCardSummary() : renderNormalSummary()}
             </CardContent>
         </Card>

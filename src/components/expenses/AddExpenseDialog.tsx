@@ -32,8 +32,8 @@ import * as React from 'react';
 import { useState, useMemo, useEffect, useCallback, useTransition } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { useDoc, useFirestore, useUser, useCollection, useMemoFirebase, setDocumentNonBlocking, commitBatchNonBlocking } from '@/firebase';
-import { collection, doc, serverTimestamp, writeBatch, increment, query, orderBy, Timestamp } from 'firebase/firestore';
-import { UserProfile, Category, Tag, Account, EnrichedExpense } from '@/lib/types';
+import { collection, doc, serverTimestamp, writeBatch, increment, query, orderBy, limit, Timestamp } from 'firebase/firestore';
+import { UserProfile, Category, Tag, Account, Expense, EnrichedExpense } from '@/lib/types';
 import { getLinkedSpaceIds, addExpenseMirrorToBatch } from '@/lib/shared-space';
 import * as LucideIcons from 'lucide-react';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -47,6 +47,11 @@ import { useDebounce } from 'use-debounce';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { DateTimePicker } from '@/components/DateTimePicker';
 import { Button } from '@/components/ui/button';
+
+// The tags used most in this many of the latest entries are offered as one-tap buttons.
+const RECENT_EXPENSES = 50;
+const MAX_COMMON_TAGS = 6;
+const NO_EXPENSES: Expense[] = [];
 
 // --- Helper Logic ---
 
@@ -212,10 +217,18 @@ const FloatingLabelSelect = React.forwardRef<HTMLButtonElement, React.ComponentP
 );
 FloatingLabelSelect.displayName = 'FloatingLabelSelect';
 
-const TagCombobox = ({ field, tags, onQuickAdd, isRequired, isSuggesting }: { field: any, tags: Tag[], onQuickAdd: (name: string, icon: string) => Promise<string|undefined>, isRequired: boolean, isSuggesting: boolean }) => {
+const TagCombobox = ({ field, tags, commonTags, onQuickAdd, isRequired, isSuggesting }: { field: any, tags: Tag[], commonTags: Tag[], onQuickAdd: (name: string, icon: string) => Promise<string|undefined>, isRequired: boolean, isSuggesting: boolean }) => {
     const inputRef = React.useRef<HTMLInputElement>(null);
+    const suggestionsRef = React.useRef<HTMLDivElement>(null);
     const [open, setOpen] = useState(false);
     const [inputValue, setInputValue] = useState("");
+
+    // The list opens below the visible part of the scrolling form. cmdk only scrolls to it when
+    // text is deleted, so bring it into view on focus and on every character as well.
+    useEffect(() => {
+        if (open) suggestionsRef.current?.scrollIntoView({ block: 'nearest' });
+    }, [open, inputValue]);
+
     const selectedTagIds = new Set<string>(field.value as string[] || []);
 
     const handleUnselect = useCallback((tagId: string) => {
@@ -246,6 +259,8 @@ const TagCombobox = ({ field, tags, onQuickAdd, isRequired, isSuggesting }: { fi
             tag.name.toLowerCase().includes(query)
         );
     }, [tags, inputValue]);
+
+    const unselectedCommonTags = commonTags.filter(tag => !selectedTagIds.has(tag.id));
 
     const renderIcon = (iconName: string | undefined, className?: string) => {
         if (!iconName) return null;
@@ -287,9 +302,27 @@ const TagCombobox = ({ field, tags, onQuickAdd, isRequired, isSuggesting }: { fi
                     />
                 </div>
             </div>
+            {!inputValue && unselectedCommonTags.length > 0 && (
+                // Keys pressed here are for these buttons, not for the suggestion list.
+                <div className="mt-2 flex flex-wrap gap-1.5" onKeyDown={(e) => e.stopPropagation()}>
+                    {unselectedCommonTags.map(tag => (
+                        <button
+                            key={tag.id}
+                            type="button"
+                            // Leaves the focus where it is, so the keyboard neither opens nor closes.
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={(e) => { e.stopPropagation(); field.onChange([...(field.value || []), tag.id]); }}
+                            className="flex h-8 max-w-full items-center gap-1.5 rounded-full border bg-background px-3 text-xs font-medium hover:bg-accent"
+                        >
+                            {renderIcon(tag.icon, "h-3.5 w-3.5 flex-shrink-0")}
+                            <span className="truncate">{tag.name}</span>
+                        </button>
+                    ))}
+                </div>
+            )}
             <div className="relative mt-2" onClick={(e) => e.stopPropagation()}>
                 {open && (
-                    <div className="absolute w-full z-10 top-0 rounded-md border bg-popover text-popover-foreground shadow-md outline-none animate-in">
+                    <div ref={suggestionsRef} className="absolute w-full z-10 top-0 rounded-md border bg-popover text-popover-foreground shadow-md outline-none animate-in">
                         <CommandList>
                             <ScrollArea className="h-48">
                                 <CommandGroup className={cn(
@@ -332,7 +365,7 @@ const TagCombobox = ({ field, tags, onQuickAdd, isRequired, isSuggesting }: { fi
     );
 };
 
-function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, isEditMode }: { form: UseFormReturn<any>; onSubmit: (e: React.BaseSyntheticEvent) => Promise<void>; id: string; accounts: Account[]; categories: Category[]; tags: Tag[]; isEditMode: boolean; }) {
+function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExpenses, isEditMode }: { form: UseFormReturn<any>; onSubmit: (e: React.BaseSyntheticEvent) => Promise<void>; id: string; accounts: Account[]; categories: Category[]; tags: Tag[]; recentExpenses: Expense[]; isEditMode: boolean; }) {
     const { user } = useUser();
     const firestore = useFirestore();
     const { toast } = useToast();
@@ -354,6 +387,14 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, isEditMod
     const activeAccounts = useMemo(() => accounts?.filter(acc => acc.status === 'active' || acc.status === undefined) || [], [accounts]);
     const activeCategories = useMemo(() => categories?.filter(c => c.status === 'active' || c.status === undefined) || [], [categories]);
     const activeTags = useMemo(() => tags?.filter(t => t.status === 'active' || t.status === undefined) || [], [tags]);
+    const commonTags = useMemo(() => {
+        const uses = new Map<string, number>();
+        recentExpenses.forEach(expense => expense.tagIds?.forEach(tagId => uses.set(tagId, (uses.get(tagId) ?? 0) + 1)));
+        return activeTags
+            .filter(tag => uses.has(tag.id))
+            .sort((a, b) => uses.get(b.id)! - uses.get(a.id)!)
+            .slice(0, MAX_COMMON_TAGS);
+    }, [activeTags, recentExpenses]);
     
     const isAiSuggestionEnabled = userProfile?.dashboardSettings?.isAiSuggestionEnabled ?? true;
 
@@ -471,7 +512,7 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, isEditMod
         tagIds: (
             <FormField key="tagIds" control={form.control} name="tagIds" render={({ field }) => (
                 <FormItem>
-                    <TagCombobox field={field} tags={activeTags} onQuickAdd={(name, icon) => handleQuickAdd('Tag', name, icon)} isRequired={isTagRequired} isSuggesting={isSuggesting} />
+                    <TagCombobox field={field} tags={activeTags} commonTags={commonTags} onQuickAdd={(name, icon) => handleQuickAdd('Tag', name, icon)} isRequired={isTagRequired} isSuggesting={isSuggesting} />
                     <FormMessage />
                 </FormItem>
             )} />
@@ -506,7 +547,7 @@ export function AddExpenseDialog({ children, expenseToEdit, initialType, onSaveS
     const isOpen = externalOpen !== undefined ? externalOpen : internalOpen;
     const setOpen = externalOnOpenChange !== undefined ? externalOnOpenChange : setInternalOpen;
 
-    const { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts, categories, tags } = useExpenseForm({ setOpen, expenseToEdit, initialType, open: isOpen, onSaveSuccess });
+    const { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts, categories, tags, recentExpenses } = useExpenseForm({ setOpen, expenseToEdit, initialType, open: isOpen, onSaveSuccess });
 
     return (
         <Dialog open={isOpen} onOpenChange={setOpen}>
@@ -526,6 +567,7 @@ export function AddExpenseDialog({ children, expenseToEdit, initialType, onSaveS
                         accounts={accounts || []} 
                         categories={categories || []} 
                         tags={tags || []} 
+                        recentExpenses={recentExpenses}
                         isEditMode={isEditMode}
                     />
                 </div>
@@ -578,6 +620,10 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
     const { data: categories } = useCollection<Category>(userCategoriesQuery);
     const { data: accounts } = useCollection<Account>(userAccountsQuery);
     const { data: tags } = useCollection<Tag>(userTagsQuery);
+
+    // Only while the form is open. This is the query the Transactions list starts with, so there it costs nothing extra.
+    const recentExpensesQuery = useMemoFirebase(() => user && open ? query(collection(firestore, `users/${user.uid}/expenses`), orderBy('date', 'desc'), limit(RECENT_EXPENSES)) : null, [user, firestore, open]);
+    const { data: recentExpenses } = useCollection<Expense>(recentExpensesQuery);
 
     const expenseSchema = useMemo(() => createExpenseSchema(userProfile?.expenseFieldSettings), [userProfile?.expenseFieldSettings]);
     const getNewFormValues = useCallback((keepDate?: Date, keepAccount?: string) => ({
@@ -679,5 +725,5 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
         } finally { setLoadingState('idle'); }
     }
 
-    return { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts: accounts || [], categories: categories || [], tags: tags || [] };
+    return { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts: accounts || [], categories: categories || [], tags: tags || [], recentExpenses: recentExpenses || NO_EXPENSES };
 }

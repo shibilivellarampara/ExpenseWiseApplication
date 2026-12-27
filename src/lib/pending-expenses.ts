@@ -18,6 +18,12 @@ export type PendingExpenseValues = {
   tagIds?: string[];
 };
 
+/** A debt record made together with a new entry. It gets the entry's id, so it can't be made twice. */
+export type NewDebt = Pick<PendingExpenseValues, 'amount' | 'date' | 'description'> & {
+  personName: string;
+  type: 'lent' | 'borrowed';
+};
+
 type StoredExpense = {
   token: string;
   session: string;
@@ -27,6 +33,7 @@ type StoredExpense = {
   // What the entry should end up as. null: deleted.
   values: (Omit<PendingExpenseValues, 'date'> & { date: number }) | null;
   linkedSpaceIds: string[];
+  debt?: Omit<NewDebt, 'date'> & { date: number };
   savedAt: number;
 };
 
@@ -52,11 +59,26 @@ function read(key: string): StoredExpense | null {
   }
 }
 
+/** The document a new debt record is saved as, like the ones added on the Debts screen. */
+export function newDebtDocument(uid: string, expenseId: string, debt: NewDebt) {
+  return {
+    id: expenseId,
+    userId: uid,
+    personName: debt.personName,
+    amount: debt.amount,
+    type: debt.type,
+    description: debt.description || '',
+    date: Timestamp.fromDate(debt.date),
+    status: 'pending',
+    createdAt: serverTimestamp(),
+  };
+}
+
 /** Call right before the write is sent. Returns a function to call once the server has answered. */
 export function rememberPendingExpense(
   uid: string,
   expenseId: string,
-  entry: { isNew: boolean; values: PendingExpenseValues | null; linkedSpaceIds?: string[] }
+  entry: { isNew: boolean; values: PendingExpenseValues | null; linkedSpaceIds?: string[]; debt?: NewDebt }
 ): () => void {
   const key = keyPrefix(uid) + expenseId;
   const token = randomId();
@@ -70,6 +92,7 @@ export function rememberPendingExpense(
       isNew: entry.isNew || !!earlier?.isNew,
       values: entry.values && { ...entry.values, date: entry.values.date.getTime() },
       linkedSpaceIds: entry.linkedSpaceIds ?? earlier?.linkedSpaceIds ?? [],
+      debt: entry.debt ? { ...entry.debt, date: entry.debt.date.getTime() } : earlier?.debt,
       savedAt: Date.now(),
     };
     localStorage.setItem(key, JSON.stringify(stored));
@@ -124,6 +147,10 @@ async function finish(firestore: Firestore, uid: string, stored: StoredExpense) 
       return;
     }
     transaction.set(expenseRef, { ...data, id: stored.expenseId, userId: uid, createdAt: Timestamp.fromMillis(stored.savedAt) });
+    if (stored.debt) {
+      const debt = { ...stored.debt, date: new Date(stored.debt.date) };
+      transaction.set(doc(firestore, `users/${uid}/debts`, stored.expenseId), newDebtDocument(uid, stored.expenseId, debt));
+    }
     stored.linkedSpaceIds.forEach(spaceId => addExpenseMirrorToBatch(transaction as unknown as WriteBatch, firestore, spaceId, {
       id: stored.expenseId,
       userId: uid,

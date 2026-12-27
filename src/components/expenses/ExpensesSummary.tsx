@@ -3,6 +3,7 @@
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Account, EnrichedExpense } from "@/lib/types";
+import type { ExpenseTotals, TotalsStatus } from "@/hooks/use-expense-totals";
 import { useMemo } from "react";
 import { getCurrencySymbol } from "@/lib/currencies";
 import { cn, formatAmount } from "@/lib/utils";
@@ -13,11 +14,13 @@ interface ExpensesSummaryProps {
     currency?: string;
     isLoading?: boolean;
     selectedAccount?: Account;
+    /** Totals from the server. When given, they replace adding up `expenses`. */
+    serverTotals?: { totals: ExpenseTotals | null; status: TotalsStatus };
 }
 
 const featuredCardClass = "rounded-[20px] shadow-[0_8px_24px_rgba(0,0,0,0.08),0_-8px_24px_rgba(0,0,0,0.08),0_2px_6px_rgba(0,0,0,0.04)] -translate-y-0.5 border-none overflow-hidden bg-card transition-all duration-300 relative z-10";
 
-export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount }: ExpensesSummaryProps) {
+export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount, serverTotals }: ExpensesSummaryProps) {
     const currencySymbol = getCurrencySymbol(currency);
 
     const summary = useMemo(() => {
@@ -25,11 +28,11 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
             return { totalIn: 0, totalOut: 0, netFlow: 0, inPercent: 50 };
         }
 
-        const totalIn = expenses
+        const totalIn = serverTotals ? serverTotals.totals?.totalIn ?? 0 : expenses
             .filter(exp => exp.type === 'income')
             .reduce((sum, exp) => sum + exp.amount, 0);
         
-        const totalOut = expenses
+        const totalOut = serverTotals ? serverTotals.totals?.totalOut ?? 0 : expenses
             .filter(exp => exp.type === 'expense')
             .reduce((sum, exp) => sum + exp.amount, 0);
 
@@ -38,7 +41,7 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
         const inPercent = total > 0 ? (totalIn / total) * 100 : 50;
 
         return { totalIn, totalOut, netFlow, inPercent };
-    }, [expenses]);
+    }, [expenses, serverTotals?.totals]);
     
     const creditCardSummary = useMemo(() => {
         if (selectedAccount?.type !== 'credit_card') return null;
@@ -53,7 +56,18 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
         }
     }, [selectedAccount]);
 
-    if (isLoading) {
+    if (serverTotals?.status === 'unavailable') {
+        return (
+            <Card className={featuredCardClass}>
+                <CardContent className="p-6">
+                    <p className="text-sm font-bold">Totals unavailable</p>
+                    <p className="text-xs text-muted-foreground mt-1">They will show again once you're back online.</p>
+                </CardContent>
+            </Card>
+        );
+    }
+
+    if (isLoading || (serverTotals && !serverTotals.totals)) {
         return <Skeleton className="h-32 w-full rounded-[20px]" />;
     }
 
@@ -158,7 +172,7 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
 
     return (
         <Card className={featuredCardClass}>
-            <CardContent className="p-6">
+            <CardContent className={cn("p-6 transition-opacity", serverTotals?.status === 'refreshing' && "opacity-50")}>
                 {creditCardSummary ? renderCreditCardSummary() : renderNormalSummary()}
             </CardContent>
         </Card>

@@ -17,6 +17,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useExpenseTotals } from "@/hooks/use-expense-totals";
 import { buildListQuery, isMissingIndexError, matchesFilters, needsFullList } from "@/lib/expense-query";
 import { PageHeader } from "@/components/PageHeader";
+import { forgetPendingExpenses } from "@/lib/pending-expenses";
 
 type ProcessedExpense = Omit<Expense, 'date'> & { date: Date };
 
@@ -287,6 +288,7 @@ function ExpensesPageContent() {
                 batch.update(accountRef, { balance: increment(amountChange) });
             });
 
+            forgetPendingExpenses(user.uid, idsToDelete);
             await commitBatchNonBlocking(batch, `users/${user.uid}/expenses`);
             toast({
                 title: `${idsToDelete.length} Transaction(s) Deleted`,

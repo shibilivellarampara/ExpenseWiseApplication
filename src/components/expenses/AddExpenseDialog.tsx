@@ -52,6 +52,8 @@ import { Button } from '@/components/ui/button';
 const RECENT_EXPENSES = 50;
 const MAX_COMMON_TAGS = 6;
 const NO_EXPENSES: Expense[] = [];
+// The category list entry that opens the "Add New Category" dialog instead of being selected.
+const CREATE_CATEGORY = '__create__';
 
 // --- Helper Logic ---
 
@@ -81,24 +83,34 @@ const createExpenseSchema = (settings?: UserProfile['expenseFieldSettings']) => 
 
 // --- Internal Components ---
 
+type QuickAddType = 'Category' | 'Tag';
+
+const defaultQuickAddIcon = (type: QuickAddType) => type === 'Category' ? 'Shapes' : 'Tag';
+
 interface QuickAddItemDialogProps {
-    type: 'Category' | 'Tag';
+    type: QuickAddType;
+    initialName: string;
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
     onSave: (name: string, icon: string) => Promise<string | undefined>;
-    onOpenChange?: (open: boolean) => void;
-    children: React.ReactNode;
 }
 
-function QuickAddItemDialog({ type, onSave, onOpenChange, children }: QuickAddItemDialogProps) {
-    const [open, setOpen] = useState(false);
-    const [name, setName] = useState('');
-    const [icon, setIcon] = useState(type === 'Category' ? 'Shapes' : 'Tag');
+/**
+ * Belongs next to the form, not inside the tag or category list: those lists close as soon as the
+ * focus leaves them, and everything rendered inside them closes with them.
+ */
+function QuickAddItemDialog({ type, initialName, open, onOpenChange, onSave }: QuickAddItemDialogProps) {
+    const nameRef = React.useRef<HTMLInputElement>(null);
+    const [name, setName] = useState(initialName);
+    const [icon, setIcon] = useState(defaultQuickAddIcon(type));
     const [isSaving, setIsSaving] = useState(false);
     const [iconPopoverOpen, setIconPopoverOpen] = useState(false);
 
-    const handleOpen = (newOpen: boolean) => {
-        setOpen(newOpen);
-        if (onOpenChange) onOpenChange(newOpen);
-    }
+    useEffect(() => {
+        if (!open) return;
+        setName(initialName);
+        setIcon(defaultQuickAddIcon(type));
+    }, [open, type, initialName]);
 
     const renderIcon = (iconName: string) => {
         const IconComponent = (LucideIcons as any)[iconName];
@@ -106,39 +118,35 @@ function QuickAddItemDialog({ type, onSave, onOpenChange, children }: QuickAddIt
     };
 
     const handleSave = async () => {
-        if (!name) return;
+        if (!name.trim() || isSaving) return;
         setIsSaving(true);
-        const newId = await onSave(name, icon);
-        if (newId) {
-            handleOpen(false);
-            setName('');
-            setIcon(type === 'Category' ? 'Shapes' : 'Tag');
-        }
+        const newId = await onSave(name.trim(), icon);
+        if (newId) onOpenChange(false);
         setIsSaving(false);
     };
 
     return (
-        <Dialog open={open} onOpenChange={handleOpen}>
-            <DialogTrigger asChild>{children}</DialogTrigger>
-            <DialogContent onOpenAutoFocus={(e) => e.preventDefault()}>
+        <Dialog open={open} onOpenChange={onOpenChange}>
+            <DialogContent onOpenAutoFocus={(e) => { e.preventDefault(); nameRef.current?.focus(); }}>
                 <DialogHeader>
                     <DialogTitle>Add New {type}</DialogTitle>
                 </DialogHeader>
                 <div className="space-y-4 py-4" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
                     <Input
+                        ref={nameRef}
                         placeholder={`${type} Name`}
                         value={name}
                         onChange={(e) => setName(e.target.value)}
-                        autoFocus
+                        onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); handleSave(); } }}
                     />
-                    <Popover open={iconPopoverOpen} onOpenChange={setIconPopoverOpen}>
+                    <Popover modal open={iconPopoverOpen} onOpenChange={setIconPopoverOpen}>
                         <PopoverTrigger asChild>
                             <Button variant="outline" className="w-full justify-start">
                                 {renderIcon(icon)}
                                 <span className="ml-2">{icon}</span>
                             </Button>
                         </PopoverTrigger>
-                        <PopoverContent className="w-auto grid grid-cols-5 gap-2">
+                        <PopoverContent className="w-auto grid grid-cols-5 gap-2 max-h-[min(18rem,var(--radix-popover-content-available-height))] overflow-y-auto">
                             {availableIcons.map(iconName => (
                                 <Button key={iconName} variant="ghost" size="icon" onClick={() => {setIcon(iconName); setIconPopoverOpen(false);}}>
                                     {renderIcon(iconName)}
@@ -148,8 +156,8 @@ function QuickAddItemDialog({ type, onSave, onOpenChange, children }: QuickAddIt
                     </Popover>
                 </div>
                 <DialogFooter>
-                    <Button variant="outline" onClick={() => handleOpen(false)}>Cancel</Button>
-                    <Button onClick={handleSave} disabled={isSaving || !name}>
+                    <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
+                    <Button onClick={handleSave} disabled={isSaving || !name.trim()}>
                         {isSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                         Save
                     </Button>
@@ -217,7 +225,7 @@ const FloatingLabelSelect = React.forwardRef<HTMLButtonElement, React.ComponentP
 );
 FloatingLabelSelect.displayName = 'FloatingLabelSelect';
 
-const TagCombobox = ({ field, tags, commonTags, onQuickAdd, isRequired, isSuggesting }: { field: any, tags: Tag[], commonTags: Tag[], onQuickAdd: (name: string, icon: string) => Promise<string|undefined>, isRequired: boolean, isSuggesting: boolean }) => {
+const TagCombobox = ({ field, tags, commonTags, onCreate, isRequired, isSuggesting }: { field: any, tags: Tag[], commonTags: Tag[], onCreate: (name: string) => void, isRequired: boolean, isSuggesting: boolean }) => {
     const inputRef = React.useRef<HTMLInputElement>(null);
     const suggestionsRef = React.useRef<HTMLDivElement>(null);
     const [open, setOpen] = useState(false);
@@ -329,11 +337,14 @@ const TagCombobox = ({ field, tags, commonTags, onQuickAdd, isRequired, isSugges
                                     "p-2",
                                     tags.length > 10 ? 'grid grid-cols-2 gap-1' : 'flex flex-col gap-1'
                                 )}>
-                                    <QuickAddItemDialog type="Tag" onSave={onQuickAdd} onOpenChange={setOpen}>
-                                        <div className="flex items-center gap-2 p-2 text-sm text-primary cursor-pointer w-full hover:bg-accent rounded-sm">
-                                            <PlusCircle className="h-4 w-4" /> Create new tag
-                                        </div>
-                                    </QuickAddItemDialog>
+                                    <button
+                                        type="button"
+                                        onClick={() => { onCreate(inputValue.trim()); setInputValue(""); setOpen(false); }}
+                                        className="flex items-center gap-2 p-2 text-sm text-primary cursor-pointer w-full hover:bg-accent rounded-sm"
+                                    >
+                                        <PlusCircle className="h-4 w-4 flex-shrink-0" />
+                                        <span className="truncate">{inputValue.trim() ? `Create "${inputValue.trim()}"` : 'Create new tag'}</span>
+                                    </button>
                                     {filteredTags.map(tag => (
                                         <CommandItem
                                             key={tag.id}
@@ -452,19 +463,38 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
     const fieldOrder = userProfile?.transactionFieldOrder || ['description', 'accountId', 'categoryId', 'tagIds'];
     let visibleFields = userProfile?.expenseFieldSettings?.visibleFields || ['description', 'accountId', 'categoryId', 'tagIds'];
 
-    const handleQuickAdd = async (type: 'Category' | 'Tag', name: string, icon: string): Promise<string | undefined> => {
+    const [quickAdd, setQuickAdd] = useState<{ type: QuickAddType; name: string; open: boolean }>({ type: 'Tag', name: '', open: false });
+
+    const selectItem = (type: QuickAddType, itemId: string) => {
+        if (type === 'Category') {
+            form.setValue('categoryId', itemId, { shouldValidate: true, shouldDirty: true });
+        } else {
+            form.setValue('tagIds', [...new Set([...(form.getValues('tagIds') || []), itemId])], { shouldValidate: true, shouldDirty: true });
+        }
+    };
+
+    const handleQuickAdd = async (type: QuickAddType, name: string, icon: string): Promise<string | undefined> => {
         if (!user || !firestore) return;
+
+        const isSameName = (item: Category | Tag) => item.name.toLowerCase() === name.toLowerCase();
+        const existing = (type === 'Category' ? activeCategories : activeTags).find(isSameName);
+        if (existing) {
+            selectItem(type, existing.id);
+            toast({ title: `${type} already exists`, description: `"${existing.name}" is selected.` });
+            return existing.id;
+        }
+        if ((type === 'Category' ? categories : tags).some(isSameName)) {
+            toast({ variant: 'destructive', title: `Duplicate ${type}`, description: `"${name}" is archived. Restore it in Profile to use it again.` });
+            return undefined;
+        }
+
         const ref = collection(firestore, `users/${user.uid}/${type === 'Category' ? 'categories' : 'tags'}`);
         try {
             const newDocRef = doc(ref);
             const docId = newDocRef.id;
             await setDocumentNonBlocking(newDocRef, { id: docId, name, icon, userId: user.uid, status: 'active' });
             toast({ title: `${type} Added` });
-            if (type === 'Category') form.setValue('categoryId', docId, { shouldValidate: true });
-            else {
-                const currentTagIds = form.getValues('tagIds') || [];
-                form.setValue('tagIds', [...currentTagIds, docId], { shouldValidate: true });
-            }
+            selectItem(type, docId);
             return docId;
         } catch (error) {
             toast({ variant: 'destructive', title: `Error Adding ${type}` });
@@ -496,10 +526,8 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
         categoryId: (
             <FormField key="categoryId" control={form.control} name="categoryId" render={({ field }) => (
                 <FormItem>
-                    <FloatingLabelSelect label={`Category${isCategoryRequired ? ' *' : ''}`} id="categoryId" onValueChange={field.onChange} value={field.value}>
-                        <QuickAddItemDialog type="Category" onSave={(name, icon) => handleQuickAdd('Category', name, icon)}>
-                            <div className="flex items-center gap-2 p-2 cursor-pointer hover:bg-accent rounded-md text-primary"><PlusCircle className="h-4 w-4" />Create new category</div>
-                        </QuickAddItemDialog>
+                    <FloatingLabelSelect label={`Category${isCategoryRequired ? ' *' : ''}`} id="categoryId" value={field.value} onValueChange={(value) => value === CREATE_CATEGORY ? setQuickAdd({ type: 'Category', name: '', open: true }) : field.onChange(value)}>
+                        <SelectItem value={CREATE_CATEGORY} className="text-primary"><div className="flex items-center"><PlusCircle className="mr-2 h-4 w-4" />Create new category</div></SelectItem>
                         <SelectItem value="__none__">No Category</SelectItem>
                         {activeCategories?.map(cat => (
                             <SelectItem key={cat.id} value={cat.id}><div className="flex items-center">{renderIcon(cat.icon)}{cat.name}</div></SelectItem>
@@ -512,7 +540,7 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
         tagIds: (
             <FormField key="tagIds" control={form.control} name="tagIds" render={({ field }) => (
                 <FormItem>
-                    <TagCombobox field={field} tags={activeTags} commonTags={commonTags} onQuickAdd={(name, icon) => handleQuickAdd('Tag', name, icon)} isRequired={isTagRequired} isSuggesting={isSuggesting} />
+                    <TagCombobox field={field} tags={activeTags} commonTags={commonTags} onCreate={(name) => setQuickAdd({ type: 'Tag', name, open: true })} isRequired={isTagRequired} isSuggesting={isSuggesting} />
                     <FormMessage />
                 </FormItem>
             )} />
@@ -538,6 +566,13 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
                 )} />
                 {fieldOrder.filter(f => visibleFields.includes(f)).map(fieldName => formFields[fieldName])}
             </form>
+            <QuickAddItemDialog
+                type={quickAdd.type}
+                initialName={quickAdd.name}
+                open={quickAdd.open}
+                onOpenChange={(open) => setQuickAdd(current => ({ ...current, open }))}
+                onSave={(name, icon) => handleQuickAdd(quickAdd.type, name, icon)}
+            />
         </Form>
     );
 }

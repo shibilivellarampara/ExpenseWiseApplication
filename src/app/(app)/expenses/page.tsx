@@ -5,19 +5,55 @@ import { ExpensesTable } from "@/components/expenses/ExpensesTable";
 import { Button } from "@/components/ui/button";
 import { useCollection, useFirestore, useUser, useMemoFirebase, useDoc, commitBatchNonBlocking } from "@/firebase";
 import { Expense, EnrichedExpense, Category, Account, Tag, UserProfile } from "@/lib/types";
-import { collection, orderBy, query, doc, where, Timestamp, writeBatch, increment } from "firebase/firestore";
+import { collection, orderBy, query, doc, writeBatch, increment, limit, Query } from "firebase/firestore";
 import { Plus } from "lucide-react";
-import { useMemo, useState, useCallback, useEffect, Suspense } from "react";
+import { useMemo, useState, useCallback, useEffect, useRef, Suspense } from "react";
 import { ExpensesFilters, Filters } from "@/components/expenses/ExpensesFilters";
-import { endOfDay, startOfDay } from 'date-fns';
 import { ExpensesSummary } from "@/components/expenses/ExpensesSummary";
 import { useDebounce } from "use-debounce";
 import { useSearchParams } from "next/navigation";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useToast } from "@/hooks/use-toast";
+import { useExpenseTotals } from "@/hooks/use-expense-totals";
+import { buildListQuery, isMissingIndexError, matchesFilters, needsFullList } from "@/lib/expense-query";
 import { PageHeader } from "@/components/PageHeader";
 
 type ProcessedExpense = Omit<Expense, 'date'> & { date: Date };
+
+const PAGE_SIZE = 50;
+const NO_FIELD_FILTERS: Omit<Filters, 'dateRange'> = { type: 'all', categories: [], accounts: [], tags: [], searchQuery: '' };
+
+const getAmountChange = (tx: { type: string; amount: number }) => (tx.type === 'income' ? tx.amount : -tx.amount);
+
+/** Running balance per account, added up from the oldest entry. Needs the whole list. */
+function withBalancesFromStart(expenses: ProcessedExpense[]): ProcessedExpense[] {
+    const transactionsByAccount: Record<string, ProcessedExpense[]> = {};
+    expenses.forEach(tx => {
+        if (!tx.accountId) return;
+        (transactionsByAccount[tx.accountId] ??= []).push(tx);
+    });
+
+    return Object.values(transactionsByAccount).flatMap(accountTransactions => {
+        let running = 0;
+        return accountTransactions
+            .sort((a, b) => a.date.getTime() - b.date.getTime())
+            .map(tx => {
+                running += getAmountChange(tx);
+                return { ...tx, runningBalance: running };
+            });
+    });
+}
+
+/** Running balance per account, taken back from the latest one. Works on a partly loaded list, newest first. */
+function withBalancesFromLatest(expenses: ProcessedExpense[], latestBalances: Map<string, number>): ProcessedExpense[] {
+    const running = new Map(latestBalances);
+    return expenses.map(tx => {
+        const balance = running.get(tx.accountId);
+        if (balance === undefined) return { ...tx, runningBalance: undefined };
+        running.set(tx.accountId, balance - getAmountChange(tx));
+        return { ...tx, runningBalance: balance };
+    });
+}
 
 function ExpensesPageContent() {
     const { user } = useUser();
@@ -52,27 +88,42 @@ function ExpensesPageContent() {
     
     const [debouncedSearchQuery] = useDebounce(filters.searchQuery, 300);
 
+    const activeFilters = useMemo<Filters>(
+        () => ({ ...filters, searchQuery: debouncedSearchQuery }),
+        [filters, debouncedSearchQuery]
+    );
+
+    // Normally only recent entries are loaded and Firestore adds up the totals. The whole list is
+    // loaded, as a fallback, for a text search or while a Firestore index is missing.
+    const [isIndexMissing, setIsIndexMissing] = useState(false);
+    const loadsFullList = isIndexMissing || needsFullList(activeFilters);
+
+    const { type, accounts: accountFilter, categories: categoryFilter, tags: tagFilter, dateRange } = filters;
+    const dateKey = `${dateRange.from?.getTime() ?? ''}-${dateRange.to?.getTime() ?? ''}`;
+    const listKey = loadsFullList
+        ? `full:${dateKey}`
+        : `recent:${dateKey}:${JSON.stringify([type, accountFilter, categoryFilter, tagFilter])}`;
+
+    const [page, setPage] = useState({ listKey, size: PAGE_SIZE });
+    const pageSize = page.listKey === listKey ? page.size : PAGE_SIZE;
+
+    const queryKeys = useRef(new WeakMap<Query, string>());
     const expensesQuery = useMemoFirebase(() => {
         if (!user) return null;
-
-        let q = query(collection(firestore, `users/${user.uid}/expenses`), orderBy('date', 'desc'));
-        
-        if (filters.dateRange.from) {
-            q = query(q, where('date', '>=', Timestamp.fromDate(startOfDay(filters.dateRange.from))));
-        }
-        if (filters.dateRange.to) {
-            q = query(q, where('date', '<=', Timestamp.fromDate(endOfDay(filters.dateRange.to))));
-        }
-        
+        const q = loadsFullList
+            ? buildListQuery(firestore, user.uid, { ...NO_FIELD_FILTERS, dateRange })
+            : query(buildListQuery(firestore, user.uid, filters), limit(pageSize));
+        queryKeys.current.set(q, listKey);
         return q;
-    }, [user, firestore, filters.dateRange]);
+        // `listKey` stands for the filters, so an equal filter object doesn't load the list again.
+    }, [user, firestore, listKey, pageSize]);
     
     const categoriesQuery = useMemoFirebase(() => user ? query(collection(firestore, `users/${user.uid}/categories`), orderBy('name', 'asc')) : null, [firestore, user]);
     const accountsQuery = useMemoFirebase(() => user ? query(collection(firestore, `users/${user.uid}/accounts`), orderBy('name', 'asc')) : null, [firestore, user]);
     const tagsQuery = useMemoFirebase(() => user ? query(collection(firestore, `users/${user.uid}/tags`), orderBy('name', 'asc')) : null, [firestore, user]);
     const userProfileRef = useMemoFirebase(() => user ? doc(firestore, 'users', user.uid) : null, [user, firestore]);
 
-    const { data: allExpenses, isLoading: expensesLoading, error: expensesError, } = useCollection<Expense>(expensesQuery);
+    const { data: allExpenses, isLoading: expensesLoading, error: expensesError, source: expensesSource } = useCollection<Expense>(expensesQuery);
     const { data: categories, isLoading: categoriesLoading } = useCollection<Category>(categoriesQuery);
     const { data: accounts, isLoading: accountsLoading } = useCollection<Account>(accountsQuery);
     const { data: tags, isLoading: tagsLoading } = useCollection<Tag>(tagsQuery);
@@ -83,10 +134,30 @@ function ExpensesPageContent() {
     }, []);
 
     useEffect(() => {
-        if(expensesLoading) {
-            setSelectedExpenseIds([]);
+        setSelectedExpenseIds([]);
+    }, [listKey]);
+
+    useEffect(() => {
+        if (isMissingIndexError(expensesError)) {
+            console.warn('This filter needs a Firestore index. Deploy firestore.indexes.json.', expensesError);
+            setIsIndexMissing(true);
         }
-    }, [expensesLoading])
+    }, [expensesError]);
+
+    // False while the entries on screen still belong to the previous filter.
+    const isListCurrent = !!expensesSource && queryKeys.current.get(expensesSource) === listKey;
+    const hasMore = !loadsFullList && (expensesLoading || (allExpenses?.length ?? 0) >= pageSize);
+    const handleLoadMore = useCallback(() => {
+        if (!expensesLoading && isListCurrent) setPage({ listKey, size: pageSize + PAGE_SIZE });
+    }, [expensesLoading, isListCurrent, listKey, pageSize]);
+
+    // Counts live changes to the loaded entries. Loading more entries changes no total.
+    const [changeCount, setChangeCount] = useState(0);
+    const lastSource = useRef<Query | null>(null);
+    useEffect(() => {
+        if (expensesSource && lastSource.current === expensesSource) setChangeCount(count => count + 1);
+        lastSource.current = expensesSource;
+    }, [allExpenses, expensesSource]);
 
     const isLoading = expensesLoading || categoriesLoading || accountsLoading || tagsLoading || profileLoading;
 
@@ -101,68 +172,61 @@ function ExpensesPageContent() {
         return undefined;
     }, [filters.accounts, accounts]);
 
+    // Between two entries of one account there may be others that a category, tag or type filter
+    // hides, so the balance after each entry is only known without those filters.
+    const showsBalances = type === 'all' && categoryFilter.length === 0 && tagFilter.length === 0;
+    const balanceAccountIds = useMemo(
+        () => (showsBalances && !loadsFullList && isListCurrent
+            ? [...new Set((allExpenses ?? []).map(tx => tx.accountId).filter(Boolean))]
+            : []),
+        [showsBalances, loadsFullList, isListCurrent, allExpenses]
+    );
+
+    const { totals, balanceOffsets, status: totalsStatus } = useExpenseTotals({
+        firestore,
+        uid: user?.uid,
+        filters,
+        enabled: !loadsFullList,
+        changeSignals: [accounts, changeCount],
+        accounts,
+        balanceAccountIds,
+        onMissingIndex: useCallback(() => setIsIndexMissing(true), []),
+    });
+
+    const latestBalances = useMemo(() => {
+        const balances = new Map<string, number>();
+        // In a date range, an entry outside it also moves the stored balance, so wait for fresh sums.
+        const hasDateRange = !!(dateRange.from || dateRange.to);
+        if (!balanceOffsets || !isListCurrent || (hasDateRange && totalsStatus !== 'ready')) return balances;
+        balanceAccountIds.forEach(id => {
+            const offset = balanceOffsets[id];
+            const account = accountMap.get(id);
+            if (offset !== undefined) balances.set(id, (account?.balance ?? 0) + offset);
+        });
+        return balances;
+    }, [balanceOffsets, isListCurrent, dateRange, totalsStatus, balanceAccountIds, accountMap]);
+
     const filteredAndEnrichedExpenses = useMemo(() => {
         if (!allExpenses || !accounts) return [];
 
-        const getAmountChange = (tx: { type: string; amount: number }) => {
-            return tx.type === 'income' ? tx.amount : -tx.amount;
-        };
-        
-        const transactionsByAccount: Record<string, ProcessedExpense[]> = {};
+        const processed = allExpenses
+            .filter(tx => tx.accountId)
+            .map((tx): ProcessedExpense => ({ ...tx, date: (tx.date as any).toDate() }));
+        const allWithBalances = loadsFullList
+            ? withBalancesFromStart(processed)
+            : withBalancesFromLatest(processed, latestBalances);
 
-        allExpenses.forEach(tx => {
-            if (tx.accountId) {
-                if (!transactionsByAccount[tx.accountId]) {
-                    transactionsByAccount[tx.accountId] = [];
-                }
-                const processed: ProcessedExpense = {
-                    ...tx,
-                    date: (tx.date as any).toDate()
-                };
-                transactionsByAccount[tx.accountId].push(processed);
-            }
-        });
+        return allWithBalances
+            .filter(expense => matchesFilters(expense, activeFilters))
+            .map((expense): EnrichedExpense => ({
+                ...expense,
+                category: expense.categoryId ? categoryMap.get(expense.categoryId) : undefined,
+                account: expense.accountId ? accountMap.get(expense.accountId) : undefined,
+                tags: expense.tagIds?.map(tagId => tagMap.get(tagId)).filter(Boolean) as Tag[] || [],
+            }))
+            .sort((a, b) => b.date.getTime() - a.date.getTime());
 
-        const allWithBalances: (ProcessedExpense & { runningBalance?: number })[] = [];
-
-        for (const accountId in transactionsByAccount) {
-            const accountTransactions = transactionsByAccount[accountId];
-            accountTransactions.sort((a, b) => a.date.getTime() - b.date.getTime());
-            
-            let running = 0;
-            accountTransactions.forEach(tx => {
-                running += getAmountChange(tx);
-                allWithBalances.push({
-                    ...tx,
-                    runningBalance: running
-                });
-            });
-        }
-
-        let finalFiltered = allWithBalances.filter(expense => {
-            if (filters.type !== 'all' && expense.type !== filters.type) return false;
-            if (filters.accounts.length > 0 && !filters.accounts.includes(expense.accountId || '')) return false;
-            if (filters.categories.length > 0 && !filters.categories.includes(expense.categoryId || '')) return false;
-            if (filters.tags.length > 0 && !filters.tags.some(tagId => expense.tagIds?.includes(tagId))) return false;
-            if (debouncedSearchQuery) {
-                const lowerCaseQuery = debouncedSearchQuery.toLowerCase();
-                const descriptionMatch = expense.description?.toLowerCase().includes(lowerCaseQuery);
-                const amountMatch = String(expense.amount).includes(lowerCaseQuery);
-                return descriptionMatch || amountMatch;
-            }
-            return true;
-        });
-        
-        let enriched = finalFiltered.map((expense): EnrichedExpense => ({
-            ...expense,
-            category: expense.categoryId ? categoryMap.get(expense.categoryId) : undefined,
-            account: expense.accountId ? accountMap.get(expense.accountId) : undefined,
-            tags: expense.tagIds?.map(tagId => tagMap.get(tagId)).filter(Boolean) as Tag[] || [],
-        }));
-
-        return enriched.sort((a, b) => b.date.getTime() - a.date.getTime());
-
-    }, [allExpenses, filters, debouncedSearchQuery, categoryMap, accountMap, tagMap, accounts]);
+    }, [allExpenses, activeFilters, loadsFullList, latestBalances, categoryMap, accountMap, tagMap, accounts]);
     
     const handleFiltersChange = (newFilters: Filters) => {
         setFilters(newFilters);
@@ -242,8 +306,9 @@ function ExpensesPageContent() {
             <ExpensesSummary 
                 expenses={filteredAndEnrichedExpenses}
                 currency={userProfile?.defaultCurrency} 
-                isLoading={isLoading}
+                isLoading={loadsFullList ? isLoading || !isListCurrent : accountsLoading || profileLoading}
                 selectedAccount={selectedAccount} 
+                serverTotals={loadsFullList ? undefined : { totals, status: totalsStatus }}
             />
 
             <div className="space-y-2">
@@ -259,12 +324,14 @@ function ExpensesPageContent() {
                     expenses={filteredAndEnrichedExpenses} 
                     isLoading={isLoading && filteredAndEnrichedExpenses.length === 0} 
                     onDataChange={handleDataChange} 
-                    error={expensesError ? 'Error loading transactions' : null}
+                    error={expensesError && (loadsFullList || !isMissingIndexError(expensesError)) ? 'Error loading transactions' : null}
                     onBadgeClick={handleBadgeClick}
                     selectedIds={selectedExpenseIds}
                     onSelectionChange={setSelectedExpenseIds}
                     isDeleting={isDeleting}
                     onDeleteSelected={handleDeleteSelected}
+                    hasMore={hasMore}
+                    onLoadMore={handleLoadMore}
                 />
             </div>
 

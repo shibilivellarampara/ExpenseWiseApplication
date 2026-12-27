@@ -1,7 +1,8 @@
 
 'use client';
 
-import { Input } from '@/components/ui/input';
+import * as React from 'react';
+import { Input, InputProps } from '@/components/ui/input';
 import { FormControl } from '@/components/ui/form';
 
 // Helper to convert local string from input to a real Date object
@@ -23,37 +24,41 @@ const toDate = (dateString: string) => {
 };
 
 
+// Format a date into 'YYYY-MM-DDTHH:mm' for the input
+const formatForInput = (date: Date | null | undefined): string => {
+    if (!date) return '';
+    if (isNaN(new Date(date).getTime())) return '';
+
+    const d = new Date(date);
+    
+    // Using local time components to build the string avoids timezone shifts
+    const year = d.getFullYear();
+    const month = (d.getMonth() + 1).toString().padStart(2, '0');
+    const day = d.getDate().toString().padStart(2, '0');
+    const hours = d.getHours().toString().padStart(2, '0');
+    const minutes = d.getMinutes().toString().padStart(2, '0');
+    
+    return `${year}-${month}-${day}T${hours}:${minutes}`;
+};
+
+/** The date and time box on its own, for use outside a form. */
+export const DateTimeInput = React.forwardRef<HTMLInputElement, Omit<InputProps, 'value' | 'onChange'> & { value: Date | null | undefined; onChange: (date: Date) => void }>(
+    ({ value, onChange, ...props }, ref) => (
+        <Input
+            ref={ref}
+            type="datetime-local"
+            value={formatForInput(value)}
+            onChange={(e) => onChange(toDate(e.target.value))}
+            {...props}
+        />
+    )
+);
+DateTimeInput.displayName = 'DateTimeInput';
+
 export function DateTimePicker({ field }: { field: any }) {
-    const handleDateChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-        const dateValue = e.target.value;
-        // The input gives a string, so we convert it to a Date object
-        field.onChange(toDate(dateValue));
-    };
-
-    // Format the date from the form state into 'YYYY-MM-DDTHH:mm' for the input
-    const formatForInput = (date: Date | null | undefined): string => {
-        if (!date) return '';
-        if (isNaN(new Date(date).getTime())) return '';
-
-        const d = new Date(date);
-        
-        // Using local time components to build the string avoids timezone shifts
-        const year = d.getFullYear();
-        const month = (d.getMonth() + 1).toString().padStart(2, '0');
-        const day = d.getDate().toString().padStart(2, '0');
-        const hours = d.getHours().toString().padStart(2, '0');
-        const minutes = d.getMinutes().toString().padStart(2, '0');
-        
-        return `${year}-${month}-${day}T${hours}:${minutes}`;
-    };
-
     return (
         <FormControl>
-            <Input
-                type="datetime-local"
-                value={formatForInput(field.value)}
-                onChange={handleDateChange}
-            />
+            <DateTimeInput value={field.value} onChange={field.onChange} />
         </FormControl>
     );
 }

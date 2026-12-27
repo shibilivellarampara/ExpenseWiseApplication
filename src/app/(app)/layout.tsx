@@ -9,12 +9,14 @@ import { BottomNav } from '@/components/layout/BottomNav';
 import { cn } from '@/lib/utils';
 import { useFirestore, useUser } from '@/firebase';
 import { useRecurringExpenseProcessor } from '@/hooks/use-recurring-expense-processor';
+import { usePendingExpenseSync } from '@/hooks/use-pending-expense-sync';
 
 function AppLayoutContent({ children }: { children: React.ReactNode }) {
     const isMobile = useMediaQuery("(max-width: 768px)");
     const { user } = useUser();
     const firestore = useFirestore();
     useRecurringExpenseProcessor(firestore, user?.uid);
+    usePendingExpenseSync(firestore, user?.uid);
 
     return (
         <div className="flex h-dvh w-full flex-col bg-background">

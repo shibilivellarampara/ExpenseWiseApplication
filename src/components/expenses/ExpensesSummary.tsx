@@ -57,7 +57,7 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
     const creditCardSummary = useMemo(() => {
         if (selectedAccount?.type !== 'credit_card') return null;
 
-        const outstanding = (selectedAccount.limit || 0) - selectedAccount.balance;
+        const outstanding = Math.round(((selectedAccount.limit || 0) - selectedAccount.balance) * 100) / 100;
         const utilization = selectedAccount.limit ? (outstanding / selectedAccount.limit) * 100 : 0;
         
         return {
@@ -137,7 +137,7 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
         return (
             <div className="flex justify-between items-center">
                 <div className="space-y-0.5">
-                    <p className="text-[9px] font-bold uppercase tracking-widest text-muted-foreground/60">Outstanding</p>
+                    <p className="text-[9px] font-bold uppercase tracking-widest text-muted-foreground/60">{outstanding < 0 ? 'Extra paid' : 'Outstanding'}</p>
                     {isLoading ? <LargeAmountSkeleton /> : (
                         <p className={cn(
                             "text-2xl sm:text-3xl font-bold tracking-tight",
@@ -147,7 +147,7 @@ export function ExpensesSummary({ isLoading, currency, expenses, selectedAccount
                         </p>
                     )}
                     <p className="text-[9px] font-bold text-muted-foreground/40 uppercase tracking-widest">
-                        {creditCardSummary.utilization.toFixed(1)}% Used
+                        {Math.max(0, creditCardSummary.utilization).toFixed(1)}% Used
                     </p>
                 </div>
                 

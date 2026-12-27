@@ -335,7 +335,7 @@ export function AccountsList({ accounts, isLoading, searchActive }: AccountsList
                                     <div className="text-right">
                                         {isCreditCard ? (
                                             isPaid ? (
-                                                <Badge className="bg-primary/10 text-primary border-none font-bold">Paid</Badge>
+                                                <Badge className="bg-primary/10 text-primary border-none font-bold">{outstanding < 0 ? `Extra paid ${currencySymbol}${formatAmount(-outstanding)}` : 'Paid'}</Badge>
                                             ) : (
                                                 <p className="font-bold text-lg text-destructive leading-none">
                                                     {currencySymbol}{formatAmount(outstanding)}
@@ -365,7 +365,7 @@ export function AccountsList({ accounts, isLoading, searchActive }: AccountsList
                                                     paymentAccounts={activeOtherAccounts.filter(a => a.type === 'bank')} 
                                                     outstandingAmount={outstanding}
                                                 >
-                                                    <DropdownMenuItem onSelect={(e) => e.preventDefault()} disabled={outstanding <= 0} className={!isPaid ? "text-primary" : ""}>
+                                                    <DropdownMenuItem onSelect={(e) => e.preventDefault()} className={!isPaid ? "text-primary" : ""}>
                                                         <Handshake className="mr-2 h-4 w-4" /> Pay Bill
                                                     </DropdownMenuItem>
                                                 </PayBillDialog>

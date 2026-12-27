@@ -33,9 +33,9 @@ import { useState, useMemo, useEffect, useCallback, useTransition } from 'react'
 import { useToast } from '@/hooks/use-toast';
 import { useDoc, useFirestore, useUser, useCollection, useMemoFirebase, setDocumentNonBlocking, commitBatchNonBlocking } from '@/firebase';
 import { collection, doc, serverTimestamp, writeBatch, WriteBatch, increment, query, orderBy, limit, Timestamp } from 'firebase/firestore';
-import { UserProfile, Category, Tag, Account, Expense, EnrichedExpense } from '@/lib/types';
+import { UserProfile, Category, Tag, Account, Debt, Expense, EnrichedExpense } from '@/lib/types';
 import { getLinkedSpaceIds, addExpenseMirrorToBatch } from '@/lib/shared-space';
-import { rememberPendingExpense, PendingExpenseValues } from '@/lib/pending-expenses';
+import { rememberPendingExpense, newDebtDocument, NewDebt, PendingExpenseValues } from '@/lib/pending-expenses';
 import * as LucideIcons from 'lucide-react';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Label } from '@/components/ui/label';
@@ -46,6 +46,8 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Badge } from '@/components/ui/badge';
 import { useDebounce } from 'use-debounce';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Switch } from '@/components/ui/switch';
 import { DateTimePicker } from '@/components/DateTimePicker';
 import { Button } from '@/components/ui/button';
 
@@ -55,6 +57,7 @@ const MAX_COMMON_ITEMS = 6;
 const NO_EXPENSES: Expense[] = [];
 // The category list entry that opens the "Add New Category" dialog instead of being selected.
 const CREATE_CATEGORY = '__create__';
+const NEW_PERSON = '__new_person__';
 
 // --- Helper Logic ---
 
@@ -67,7 +70,10 @@ const mostUsed = <T extends { id: string }>(items: T[], usedIds: (string | undef
         .slice(0, MAX_COMMON_ITEMS);
 };
 
-const createExpenseSchema = (settings?: UserProfile['expenseFieldSettings']) => {
+// Money to or from another person. "Self Transfer", between own accounts, is a different category.
+const isTransferCategory = (category?: Category) => category?.name.trim().toLowerCase() === 'transfer';
+
+const createExpenseSchema = (settings: UserProfile['expenseFieldSettings'] | undefined, transferCategoryIds: string[]) => {
   const shape: any = {
     type: z.enum(['expense', 'income']).default('expense'),
     date: z.date({ required_error: 'A date is required.' }),
@@ -76,6 +82,8 @@ const createExpenseSchema = (settings?: UserProfile['expenseFieldSettings']) => 
     categoryId: z.string().optional().or(z.literal('')),
     description: z.string().optional().or(z.literal('')),
     tagIds: z.array(z.string()).optional(),
+    addToDebts: z.boolean().optional(),
+    debtPerson: z.string().optional(),
   };
 
   if (settings?.isCategoryRequired) {
@@ -88,7 +96,11 @@ const createExpenseSchema = (settings?: UserProfile['expenseFieldSettings']) => 
     shape.tagIds = z.array(z.string()).min(1, 'At least one tag is required.');
   }
 
-  return z.object(shape);
+  return z.object(shape).superRefine((values: any, context) => {
+    if (values.addToDebts && transferCategoryIds.includes(values.categoryId) && !values.debtPerson?.trim()) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['debtPerson'], message: 'Choose who this was with.' });
+    }
+  });
 };
 
 // --- Internal Components ---
@@ -258,6 +270,81 @@ const QuickPickButtons = ({ items, onPick }: { items: { id: string; name: string
                 );
             })}
         </div>
+    );
+};
+
+/** For a transfer: asks whether it is also a debt, and with whom. */
+const DebtFields = ({ form, isIncome }: { form: UseFormReturn<any>; isIncome: boolean }) => {
+    const addToDebts = !!form.watch('addToDebts');
+    return (
+        <div className="space-y-3 rounded-md border p-3">
+            <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="addToDebts" className="cursor-pointer space-y-1">
+                    <span className="block text-sm font-medium">Add this to Debts?</span>
+                    <span className="block text-xs font-normal text-muted-foreground">
+                        {isIncome ? 'You got this money from someone' : 'You gave this money to someone'}
+                    </span>
+                </Label>
+                <Switch
+                    id="addToDebts"
+                    checked={addToDebts}
+                    onCheckedChange={(checked) => {
+                        form.setValue('addToDebts', checked, { shouldDirty: true });
+                        if (!checked) form.setValue('debtPerson', '');
+                        form.clearErrors('debtPerson');
+                    }}
+                />
+            </div>
+            {addToDebts && <DebtPersonField form={form} isIncome={isIncome} />}
+        </div>
+    );
+};
+
+const DebtPersonField = ({ form, isIncome }: { form: UseFormReturn<any>; isIncome: boolean }) => {
+    const { user } = useUser();
+    const firestore = useFirestore();
+    const debtsQuery = useMemoFirebase(() => user ? query(collection(firestore, `users/${user.uid}/debts`), orderBy('date', 'desc')) : null, [user, firestore]);
+    const { data: debts, isLoading } = useCollection<Debt>(debtsQuery);
+    // People from the Debts screen, the latest first.
+    const people = useMemo(() => [...new Set((debts || []).map(debt => debt.personName))], [debts]);
+    const [isNewPerson, setIsNewPerson] = useState(false);
+    const label = isIncome ? 'From whom? *' : 'To whom? *';
+
+    if (isLoading) return <Skeleton className="h-14 w-full bg-foreground/10" />;
+
+    return (
+        <FormField control={form.control} name="debtPerson" render={({ field }) => (
+            <FormItem>
+                {isNewPerson || people.length === 0 ? (
+                    <>
+                        <FloatingLabelInput label={label} id="debtPerson" {...field} value={field.value ?? ''} autoFocus={isNewPerson} />
+                        {people.length > 0 && (
+                            <button type="button" className="text-xs font-medium text-primary" onClick={() => { setIsNewPerson(false); field.onChange(''); }}>
+                                Choose from the list
+                            </button>
+                        )}
+                    </>
+                ) : (
+                    <FloatingLabelSelect
+                        label={label}
+                        id="debtPerson"
+                        value={field.value || ''}
+                        onValueChange={(value) => {
+                            if (value === NEW_PERSON) {
+                                setIsNewPerson(true);
+                                field.onChange('');
+                            } else {
+                                field.onChange(value);
+                            }
+                        }}
+                    >
+                        <SelectItem value={NEW_PERSON} className="text-primary"><div className="flex items-center"><PlusCircle className="mr-2 h-4 w-4" />New person</div></SelectItem>
+                        {people.map(person => <SelectItem key={person} value={person}>{person}</SelectItem>)}
+                    </FloatingLabelSelect>
+                )}
+                <FormMessage />
+            </FormItem>
+        )} />
     );
 };
 
@@ -555,6 +642,9 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
                     </FloatingLabelSelect>
                     <QuickPickButtons items={commonCategories.filter(category => category.id !== field.value)} onPick={field.onChange} />
                     <FormMessage />
+                    {!isEditMode && isTransferCategory(activeCategories.find(category => category.id === field.value)) && (
+                        <DebtFields form={form} isIncome={transactionType === 'income'} />
+                    )}
                 </FormItem>
             )} />
         ),
@@ -683,11 +773,15 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
     const recentExpensesQuery = useMemoFirebase(() => user && open ? query(collection(firestore, `users/${user.uid}/expenses`), orderBy('date', 'desc'), limit(RECENT_EXPENSES)) : null, [user, firestore, open]);
     const { data: recentExpenses } = useCollection<Expense>(recentExpensesQuery);
 
-    const expenseSchema = useMemo(() => createExpenseSchema(userProfile?.expenseFieldSettings), [userProfile?.expenseFieldSettings]);
+    const transferCategoryIds = useMemo(() => (categories || []).filter(isTransferCategory).map(category => category.id), [categories]);
+    const expenseSchema = useMemo(
+        () => createExpenseSchema(userProfile?.expenseFieldSettings, isEditMode ? [] : transferCategoryIds),
+        [userProfile?.expenseFieldSettings, isEditMode, transferCategoryIds]
+    );
     const getNewFormValues = useCallback((keepDate?: Date, keepAccount?: string) => ({
         type: initialType || 'expense', amount: undefined, date: keepDate || new Date(),
         accountId: keepAccount || userProfile?.expenseFieldSettings?.defaultAccountId || '',
-        categoryId: '', description: '', tagIds: [],
+        categoryId: '', description: '', tagIds: [], addToDebts: false, debtPerson: '',
     }), [initialType, userProfile]);
     
     const form = useForm<z.infer<typeof expenseSchema>>({ resolver: zodResolver(expenseSchema), defaultValues: getNewFormValues() });
@@ -727,7 +821,8 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
     };
     const offlineNote = () => navigator.onLine === false ? "You're offline. It will sync when you're back online." : undefined;
 
-    const handleTransactionSave = (values: z.infer<typeof expenseSchema>) => {
+    const handleTransactionSave = (formValues: z.infer<typeof expenseSchema>) => {
+        const { addToDebts, debtPerson, ...values } = formValues;
         if (!firestore || !user || !categories || !accounts) return false;
         try {
             const batch = writeBatch(firestore);
@@ -777,13 +872,24 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
                 });
             });
 
+            // Saved together with the entry, so there is never one without the other. Later edits or
+            // deletes of the entry leave the debt record alone.
+            const debt: NewDebt | undefined = !isEditMode && addToDebts && transferCategoryIds.includes(values.categoryId) ? {
+                personName: debtPerson.trim(),
+                type: values.type === 'income' ? 'borrowed' : 'lent',
+                amount: values.amount,
+                description: values.description,
+                date: values.date,
+            } : undefined;
+            if (debt) batch.set(doc(firestore, `users/${user.uid}/debts`, expenseRef.id), newDebtDocument(user.uid, expenseRef.id, debt));
+
             const forget = rememberPendingExpense(user.uid, expenseRef.id, {
                 isNew: !isEditMode,
                 values: values as PendingExpenseValues,
-                ...(isEditMode ? {} : { linkedSpaceIds }),
+                ...(isEditMode ? {} : { linkedSpaceIds, debt }),
             });
             sendInBackground(batch, user.uid, forget);
-            toast({ title: isEditMode ? 'Transaction Updated' : 'Transaction Added', description: offlineNote() });
+            toast({ title: isEditMode ? 'Transaction Updated' : 'Transaction Added', description: [debt && `Added to Debts: ${debt.personName}.`, offlineNote()].filter(Boolean).join(' ') || undefined });
             onSaveSuccess?.();
             return true;
         } catch (e) {

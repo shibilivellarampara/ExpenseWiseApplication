@@ -18,7 +18,7 @@ import { Input, InputProps } from '@/components/ui/input';
 import { useToast } from '@/hooks/use-toast';
 import { useState, useEffect } from 'react';
 import { useCollection, useFirestore, useUser, useMemoFirebase, commitBatchNonBlocking } from '@/firebase';
-import { collection, doc, serverTimestamp, setDoc as setDocFirestore, writeBatch } from 'firebase/firestore';
+import { collection, deleteField, doc, increment, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
 import { Loader2, Pilcrow, ChevronDown } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
@@ -244,8 +244,13 @@ function AccountForm({ form, onSubmit, onCancel, isLoading, isEditMode }: { form
                                     step="0.01"
                                     {...field}
                                     value={field.value ?? ''}
-                                    disabled={isEditMode}
+                                    inputMode="decimal"
                                 />
+                                {isEditMode && (
+                                    <FormDescription className="text-xs px-1">
+                                        The available amount changes with the limit. The outstanding amount stays the same.
+                                    </FormDescription>
+                                )}
                                 <FormMessage />
                             </FormItem>
                         )}
@@ -449,6 +454,10 @@ export function AddAccountSheet({ children, accountToEdit }: { children: React.R
     }, [open, form, isEditMode, accountToEdit]);
 
     async function onSubmit(values: AccountFormData) {
+        if (isEditMode && accountToEdit?.limit && values.type === 'credit_card' && !values.limit) {
+            form.setError('limit', { message: 'Enter the credit limit.' });
+            return;
+        }
         setIsLoading(true);
         if (!firestore || !user) {
              toast({ variant: 'destructive', title: 'Error', description: 'Authentication not ready.' });
@@ -482,7 +491,14 @@ export function AddAccountSheet({ children, accountToEdit }: { children: React.R
         try {
             if (isEditMode && accountToEdit) {
                 const accountRef = doc(firestore, `users/${user.uid}/accounts`, accountToEdit.id);
-                await setDocFirestore(accountRef, accountData, { merge: true });
+                // A card's balance is what is still available on it, so it moves with the limit.
+                const limitChange = values.type === 'credit_card' ? (values.limit || 0) - (accountToEdit.limit || 0) : 0;
+                if (limitChange !== 0) accountData.balance = increment(limitChange);
+                // Firestore refuses undefined values. Here they stand for boxes left empty.
+                Object.keys(accountData).forEach(key => {
+                    if (accountData[key] === undefined) accountData[key] = deleteField();
+                });
+                await updateDoc(accountRef, accountData);
                 toast({ title: 'Account Updated' });
             } else {
                  const newAccountRef = doc(collection(firestore, `users/${user.uid}/accounts`));
@@ -490,6 +506,9 @@ export function AddAccountSheet({ children, accountToEdit }: { children: React.R
                      ? (values.limit || 0) - (values.balance || 0) 
                      : (values.balance || 0);
                  
+                 Object.keys(accountData).forEach(key => {
+                     if (accountData[key] === undefined) delete accountData[key];
+                 });
                  const newAccountData = {
                      ...accountData,
                      id: newAccountRef.id,

@@ -2,10 +2,10 @@
 
 import { PageHeader } from "@/components/PageHeader";
 import { useCollection, useFirestore, useUser, useMemoFirebase } from "@/firebase";
-import { Expense } from "@/lib/types";
-import { collection, orderBy, query } from "firebase/firestore";
-import { useMemo, useCallback } from "react";
-import { format, parseISO } from "date-fns";
+import { Account } from "@/lib/types";
+import { countExpensesByMonth, MonthCount } from "@/lib/expense-months";
+import { collection } from "firebase/firestore";
+import { useCallback, useEffect, useState } from "react";
 import { Card, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import Link from "next/link";
@@ -17,41 +17,37 @@ export default function TransactionsByMonthPage() {
     const { user } = useUser();
     const firestore = useFirestore();
 
-    const expensesQuery = useMemoFirebase(() => 
-        user ? query(collection(firestore, `users/${user.uid}/expenses`), orderBy('date', 'desc')) : null
-    , [firestore, user]);
+    // Adding, editing or deleting an entry changes an account balance, so this tells when to count again.
+    const accountsQuery = useMemoFirebase(() => user ? collection(firestore, `users/${user.uid}/accounts`) : null, [firestore, user]);
+    const { data: accounts } = useCollection<Account>(accountsQuery);
 
-    const { data: expenses, isLoading } = useCollection<Expense>(expensesQuery);
-    
-    // Placeholder for onSaveSuccess prop
-    const handleDataChange = useCallback(() => {}, []);
+    const [months, setMonths] = useState<MonthCount[] | null>(null);
+    const [hasError, setHasError] = useState(false);
+    const [saveCount, setSaveCount] = useState(0);
+    const handleDataChange = useCallback(() => setSaveCount(count => count + 1), []);
 
-    const months = useMemo(() => {
-        if (!expenses) return [];
+    useEffect(() => {
+        if (!user || !firestore || !accounts) return;
+        let cancelled = false;
+        countExpensesByMonth(firestore, user.uid)
+            .then(result => {
+                if (cancelled) return;
+                setMonths(result);
+                setHasError(false);
+            })
+            .catch(error => {
+                if (cancelled) return;
+                console.error('Could not count transactions', error);
+                setHasError(true);
+            });
+        return () => { cancelled = true; };
+    }, [user, firestore, accounts, saveCount]);
 
-        const monthSet = new Set<string>();
-        expenses.forEach(expense => {
-            const date = (expense.date as any).toDate();
-            monthSet.add(format(date, 'yyyy-MM'));
-        });
-
-        return Array.from(monthSet).map(monthStr => {
-            const [year, month] = monthStr.split('-');
-            const date = parseISO(`${monthStr}-01`);
-            const total = expenses.filter(e => format((e.date as any).toDate(), 'yyyy-MM') === monthStr).length;
-            return {
-                key: monthStr,
-                display: format(date, 'MMMM yyyy'),
-                year,
-                month,
-                count: total
-            };
-        });
-    }, [expenses]);
-    
     return (
         <div className="w-full space-y-8">
-            {isLoading ? (
+            {hasError ? (
+                <p className="text-sm text-muted-foreground">Couldn't load your months. Please check your network.</p>
+            ) : !months ? (
                 <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
                     {Array.from({ length: 6 }).map((_, i) => (
                         <Skeleton key={i} className="h-24 w-full" />

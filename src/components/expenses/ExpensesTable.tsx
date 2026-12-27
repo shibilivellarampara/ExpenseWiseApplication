@@ -7,7 +7,7 @@ import { Edit, Trash2, X, Loader2, Check, AlertCircle, Inbox, Clock, ListChecks,
 import { useDoc, useFirestore, useUser, useMemoFirebase } from "@/firebase";
 import { doc } from "firebase/firestore";
 import { getCurrencySymbol } from "@/lib/currencies";
-import { useMemo, useRef, useState, useCallback } from "react";
+import { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { cn, formatAmount, generateColorStyle } from "@/lib/utils";
 import { AddExpenseDialog } from "./AddExpenseDialog";
 import { Button } from "@/components/ui/button";
@@ -36,13 +36,17 @@ interface ExpensesTableProps {
   onSelectionChange: (ids: string[]) => void;
   isDeleting: boolean;
   onDeleteSelected: (ids?: string[]) => void;
+  /** Older entries exist that are not in `expenses` yet. */
+  hasMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 type VirtualRowData =
-  | { type: 'header'; label: string; key: string; dailyTotal: number }
+  // `dailyTotal` is null while some of that day's entries are not loaded yet.
+  | { type: 'header'; label: string; key: string; dailyTotal: number | null }
   | { type: 'expense'; expense: EnrichedExpense };
 
-function GroupedExpenseList({ expenses, currencySymbol, onDataChange, viewMode, onBadgeClick, selectedIds, onSelectionChange, onDeleteSelected, isDeleting }: { expenses: EnrichedExpense[], currencySymbol: string, onDataChange: () => void; viewMode: 'normal' | 'compact', onBadgeClick?: (type: 'category' | 'tag' | 'account', id: string) => void; selectedIds: string[]; onSelectionChange: (ids: string[]) => void; isDeleting: boolean; onDeleteSelected: (ids?: string[]) => void; }) {
+function GroupedExpenseList({ expenses, currencySymbol, onDataChange, viewMode, onBadgeClick, selectedIds, onSelectionChange, onDeleteSelected, isDeleting, hasMore = false, onLoadMore }: { expenses: EnrichedExpense[], currencySymbol: string, onDataChange: () => void; viewMode: 'normal' | 'compact', onBadgeClick?: (type: 'category' | 'tag' | 'account', id: string) => void; selectedIds: string[]; onSelectionChange: (ids: string[]) => void; isDeleting: boolean; onDeleteSelected: (ids?: string[]) => void; hasMore?: boolean; onLoadMore?: () => void; }) {
     
     const [focusedId, setFocusedId] = useState<string | null>(null);
     const [editingExpense, setEditingExpense] = useState<EnrichedExpense | null>(null);
@@ -131,8 +135,18 @@ function GroupedExpenseList({ expenses, currencySymbol, onDataChange, viewMode, 
             }
             rows.push({ type: 'expense', expense });
         });
+
+        if (hasMore) {
+            for (let i = rows.length - 1; i >= 0; i--) {
+                const row = rows[i];
+                if (row.type === 'header') {
+                    row.dailyTotal = null;
+                    break;
+                }
+            }
+        }
         return rows;
-    }, [expenses]);
+    }, [expenses, hasMore]);
 
     const firstTransactionId = useMemo(() => {
         const first = allRows.find(row => row.type === 'expense');
@@ -149,6 +163,12 @@ function GroupedExpenseList({ expenses, currencySymbol, onDataChange, viewMode, 
         },
         overscan: 10,
     });
+
+    const visibleRows = rowVirtualizer.getVirtualItems();
+    const lastVisibleIndex = visibleRows.length > 0 ? visibleRows[visibleRows.length - 1].index : -1;
+    useEffect(() => {
+        if (hasMore && lastVisibleIndex >= allRows.length - 1) onLoadMore?.();
+    }, [hasMore, lastVisibleIndex, allRows.length, onLoadMore]);
     
     return (
         <div className="relative">
@@ -213,12 +233,12 @@ function GroupedExpenseList({ expenses, currencySymbol, onDataChange, viewMode, 
                                     <h3 className="text-[10px] font-bold uppercase tracking-[0.2em] text-muted-foreground/50">
                                         {row.label}
                                     </h3>
-                                    <Badge variant="secondary" className={cn(
+                                    {row.dailyTotal !== null && <Badge variant="secondary" className={cn(
                                         "h-5 text-[9px] font-bold px-2 rounded-full border-none shrink-0",
                                         row.dailyTotal >= 0 ? "bg-primary/10 text-primary" : "bg-destructive/10 text-destructive"
                                     )}>
                                         {row.dailyTotal >= 0 ? '+' : '-'}{currencySymbol}{formatAmount(Math.abs(row.dailyTotal))}
-                                    </Badge>
+                                    </Badge>}
                                 </div>
                             );
                         }
@@ -433,7 +453,7 @@ function GroupedExpenseList({ expenses, currencySymbol, onDataChange, viewMode, 
     );
 }
 
-export function ExpensesTable({ expenses, isLoading, onDataChange, error, onBadgeClick, selectedIds, onSelectionChange, isDeleting, onDeleteSelected }: ExpensesTableProps) {
+export function ExpensesTable({ expenses, isLoading, onDataChange, error, onBadgeClick, selectedIds, onSelectionChange, isDeleting, onDeleteSelected, hasMore, onLoadMore }: ExpensesTableProps) {
   const { user } = useUser();
   const firestore = useFirestore();
   const userProfileRef = useMemoFirebase(() => user ? doc(firestore, 'users', user.uid) : null, [user, firestore]);
@@ -473,5 +493,5 @@ export function ExpensesTable({ expenses, isLoading, onDataChange, error, onBadg
     );
   }
 
-  return <GroupedExpenseList expenses={expenses} currencySymbol={currencySymbol} onDataChange={onDataChange} viewMode={viewMode} onBadgeClick={onBadgeClick} selectedIds={selectedIds} onSelectionChange={onSelectionChange} isDeleting={isDeleting} onDeleteSelected={onDeleteSelected} />;
+  return <GroupedExpenseList expenses={expenses} currencySymbol={currencySymbol} onDataChange={onDataChange} viewMode={viewMode} onBadgeClick={onBadgeClick} selectedIds={selectedIds} onSelectionChange={onSelectionChange} isDeleting={isDeleting} onDeleteSelected={onDeleteSelected} hasMore={hasMore} onLoadMore={onLoadMore} />;
 }

@@ -23,6 +23,8 @@ export interface UseCollectionResult<T> {
   data: WithId<T>[] | null; // Document data with ID, or null.
   isLoading: boolean;       // True if loading.
   error: FirestoreError | Error | null; // Error object, or null.
+  // The query `data` came from. It differs from the current query until the new results arrive.
+  source: Query<DocumentData> | null;
 }
 
 /* Internal implementation of Query:
@@ -60,10 +62,12 @@ export function useCollection<T = any>(
   const [data, setData] = useState<StateDataType>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<FirestoreError | Error | null>(null);
+  const [source, setSource] = useState<Query<DocumentData> | null>(null);
 
   useEffect(() => {
     if (!memoizedTargetRefOrQuery) {
       setData(null);
+      setSource(null);
       setIsLoading(false);
       setError(null);
       return;
@@ -81,10 +85,20 @@ export function useCollection<T = any>(
           results.push({ ...(doc.data() as T), id: doc.id });
         }
         setData(results);
+        setSource(memoizedTargetRefOrQuery);
         setError(null);
         setIsLoading(false);
       },
       (error: FirestoreError) => {
+        // A missing index is not a permission problem. Leave it to the caller, which can
+        // fall back to a simpler query.
+        if (error.code === 'failed-precondition') {
+          setError(error);
+          setData(null);
+          setIsLoading(false);
+          return;
+        }
+
         // This logic extracts the path from either a ref or a query
         const path: string =
           memoizedTargetRefOrQuery.type === 'collection'
@@ -108,5 +122,5 @@ export function useCollection<T = any>(
     return () => unsubscribe();
   }, [memoizedTargetRefOrQuery]); // Re-run if the target query/reference changes.
   
-  return { data, isLoading, error };
+  return { data, isLoading, error, source };
 }

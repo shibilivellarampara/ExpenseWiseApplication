@@ -32,9 +32,10 @@ import * as React from 'react';
 import { useState, useMemo, useEffect, useCallback, useTransition } from 'react';
 import { useToast } from '@/hooks/use-toast';
 import { useDoc, useFirestore, useUser, useCollection, useMemoFirebase, setDocumentNonBlocking, commitBatchNonBlocking } from '@/firebase';
-import { collection, doc, serverTimestamp, writeBatch, increment, query, orderBy, limit, Timestamp } from 'firebase/firestore';
-import { UserProfile, Category, Tag, Account, Expense, EnrichedExpense } from '@/lib/types';
+import { collection, doc, serverTimestamp, writeBatch, WriteBatch, increment, query, orderBy, limit, Timestamp } from 'firebase/firestore';
+import { UserProfile, Category, Tag, Account, Debt, Expense, EnrichedExpense } from '@/lib/types';
 import { getLinkedSpaceIds, addExpenseMirrorToBatch } from '@/lib/shared-space';
+import { rememberPendingExpense, newDebtDocument, NewDebt, PendingExpenseValues } from '@/lib/pending-expenses';
 import * as LucideIcons from 'lucide-react';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Label } from '@/components/ui/label';
@@ -45,17 +46,34 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Badge } from '@/components/ui/badge';
 import { useDebounce } from 'use-debounce';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Switch } from '@/components/ui/switch';
 import { DateTimePicker } from '@/components/DateTimePicker';
 import { Button } from '@/components/ui/button';
 
-// The tags used most in this many of the latest entries are offered as one-tap buttons.
+// The tags and categories used most in this many of the latest entries are offered as one-tap buttons.
 const RECENT_EXPENSES = 50;
-const MAX_COMMON_TAGS = 6;
+const MAX_COMMON_ITEMS = 6;
 const NO_EXPENSES: Expense[] = [];
+// The category list entry that opens the "Add New Category" dialog instead of being selected.
+const CREATE_CATEGORY = '__create__';
+const NEW_PERSON = '__new_person__';
 
 // --- Helper Logic ---
 
-const createExpenseSchema = (settings?: UserProfile['expenseFieldSettings']) => {
+const mostUsed = <T extends { id: string }>(items: T[], usedIds: (string | undefined)[]): T[] => {
+    const uses = new Map<string, number>();
+    usedIds.forEach(id => id && uses.set(id, (uses.get(id) ?? 0) + 1));
+    return items
+        .filter(item => uses.has(item.id))
+        .sort((a, b) => uses.get(b.id)! - uses.get(a.id)!)
+        .slice(0, MAX_COMMON_ITEMS);
+};
+
+// Money to or from another person. "Self Transfer", between own accounts, is a different category.
+const isTransferCategory = (category?: Category) => category?.name.trim().toLowerCase() === 'transfer';
+
+const createExpenseSchema = (settings: UserProfile['expenseFieldSettings'] | undefined, transferCategoryIds: string[]) => {
   const shape: any = {
     type: z.enum(['expense', 'income']).default('expense'),
     date: z.date({ required_error: 'A date is required.' }),
@@ -64,6 +82,8 @@ const createExpenseSchema = (settings?: UserProfile['expenseFieldSettings']) => 
     categoryId: z.string().optional().or(z.literal('')),
     description: z.string().optional().or(z.literal('')),
     tagIds: z.array(z.string()).optional(),
+    addToDebts: z.boolean().optional(),
+    debtPerson: z.string().optional(),
   };
 
   if (settings?.isCategoryRequired) {
@@ -76,29 +96,43 @@ const createExpenseSchema = (settings?: UserProfile['expenseFieldSettings']) => 
     shape.tagIds = z.array(z.string()).min(1, 'At least one tag is required.');
   }
 
-  return z.object(shape);
+  return z.object(shape).superRefine((values: any, context) => {
+    if (values.addToDebts && transferCategoryIds.includes(values.categoryId) && !values.debtPerson?.trim()) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ['debtPerson'], message: 'Choose who this was with.' });
+    }
+  });
 };
 
 // --- Internal Components ---
 
+type QuickAddType = 'Category' | 'Tag';
+
+const defaultQuickAddIcon = (type: QuickAddType) => type === 'Category' ? 'Shapes' : 'Tag';
+
 interface QuickAddItemDialogProps {
-    type: 'Category' | 'Tag';
+    type: QuickAddType;
+    initialName: string;
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
     onSave: (name: string, icon: string) => Promise<string | undefined>;
-    onOpenChange?: (open: boolean) => void;
-    children: React.ReactNode;
 }
 
-function QuickAddItemDialog({ type, onSave, onOpenChange, children }: QuickAddItemDialogProps) {
-    const [open, setOpen] = useState(false);
-    const [name, setName] = useState('');
-    const [icon, setIcon] = useState(type === 'Category' ? 'Shapes' : 'Tag');
+/**
+ * Belongs next to the form, not inside the tag or category list: those lists close as soon as the
+ * focus leaves them, and everything rendered inside them closes with them.
+ */
+function QuickAddItemDialog({ type, initialName, open, onOpenChange, onSave }: QuickAddItemDialogProps) {
+    const nameRef = React.useRef<HTMLInputElement>(null);
+    const [name, setName] = useState(initialName);
+    const [icon, setIcon] = useState(defaultQuickAddIcon(type));
     const [isSaving, setIsSaving] = useState(false);
     const [iconPopoverOpen, setIconPopoverOpen] = useState(false);
 
-    const handleOpen = (newOpen: boolean) => {
-        setOpen(newOpen);
-        if (onOpenChange) onOpenChange(newOpen);
-    }
+    useEffect(() => {
+        if (!open) return;
+        setName(initialName);
+        setIcon(defaultQuickAddIcon(type));
+    }, [open, type, initialName]);
 
     const renderIcon = (iconName: string) => {
         const IconComponent = (LucideIcons as any)[iconName];
@@ -106,39 +140,35 @@ function QuickAddItemDialog({ type, onSave, onOpenChange, children }: QuickAddIt
     };
 
     const handleSave = async () => {
-        if (!name) return;
+        if (!name.trim() || isSaving) return;
         setIsSaving(true);
-        const newId = await onSave(name, icon);
-        if (newId) {
-            handleOpen(false);
-            setName('');
-            setIcon(type === 'Category' ? 'Shapes' : 'Tag');
-        }
+        const newId = await onSave(name.trim(), icon);
+        if (newId) onOpenChange(false);
         setIsSaving(false);
     };
 
     return (
-        <Dialog open={open} onOpenChange={handleOpen}>
-            <DialogTrigger asChild>{children}</DialogTrigger>
-            <DialogContent onOpenAutoFocus={(e) => e.preventDefault()}>
+        <Dialog open={open} onOpenChange={onOpenChange}>
+            <DialogContent onOpenAutoFocus={(e) => { e.preventDefault(); nameRef.current?.focus(); }}>
                 <DialogHeader>
                     <DialogTitle>Add New {type}</DialogTitle>
                 </DialogHeader>
                 <div className="space-y-4 py-4" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
                     <Input
+                        ref={nameRef}
                         placeholder={`${type} Name`}
                         value={name}
                         onChange={(e) => setName(e.target.value)}
-                        autoFocus
+                        onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); handleSave(); } }}
                     />
-                    <Popover open={iconPopoverOpen} onOpenChange={setIconPopoverOpen}>
+                    <Popover modal open={iconPopoverOpen} onOpenChange={setIconPopoverOpen}>
                         <PopoverTrigger asChild>
                             <Button variant="outline" className="w-full justify-start">
                                 {renderIcon(icon)}
                                 <span className="ml-2">{icon}</span>
                             </Button>
                         </PopoverTrigger>
-                        <PopoverContent className="w-auto grid grid-cols-5 gap-2">
+                        <PopoverContent className="w-auto grid grid-cols-5 gap-2 max-h-[min(18rem,var(--radix-popover-content-available-height))] overflow-y-auto">
                             {availableIcons.map(iconName => (
                                 <Button key={iconName} variant="ghost" size="icon" onClick={() => {setIcon(iconName); setIconPopoverOpen(false);}}>
                                     {renderIcon(iconName)}
@@ -148,8 +178,8 @@ function QuickAddItemDialog({ type, onSave, onOpenChange, children }: QuickAddIt
                     </Popover>
                 </div>
                 <DialogFooter>
-                    <Button variant="outline" onClick={() => handleOpen(false)}>Cancel</Button>
-                    <Button onClick={handleSave} disabled={isSaving || !name}>
+                    <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
+                    <Button onClick={handleSave} disabled={isSaving || !name.trim()}>
                         {isSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                         Save
                     </Button>
@@ -217,7 +247,108 @@ const FloatingLabelSelect = React.forwardRef<HTMLButtonElement, React.ComponentP
 );
 FloatingLabelSelect.displayName = 'FloatingLabelSelect';
 
-const TagCombobox = ({ field, tags, commonTags, onQuickAdd, isRequired, isSuggesting }: { field: any, tags: Tag[], commonTags: Tag[], onQuickAdd: (name: string, icon: string) => Promise<string|undefined>, isRequired: boolean, isSuggesting: boolean }) => {
+/** One-tap buttons for the tags or categories used most. */
+const QuickPickButtons = ({ items, onPick }: { items: { id: string; name: string; icon?: string }[]; onPick: (id: string) => void }) => {
+    if (items.length === 0) return null;
+    return (
+        // Keys pressed here are for these buttons, not for a list around them.
+        <div className="mt-2 flex flex-wrap gap-1.5" onKeyDown={(e) => e.stopPropagation()}>
+            {items.map(item => {
+                const Icon = (LucideIcons as any)[item.icon || ''] || Pilcrow;
+                return (
+                    <button
+                        key={item.id}
+                        type="button"
+                        // Leaves the focus where it is, so the keyboard neither opens nor closes.
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={(e) => { e.stopPropagation(); onPick(item.id); }}
+                        className="flex h-8 max-w-full items-center gap-1.5 rounded-full border bg-background px-3 text-xs font-medium hover:bg-accent"
+                    >
+                        <Icon className="h-3.5 w-3.5 flex-shrink-0" />
+                        <span className="truncate">{item.name}</span>
+                    </button>
+                );
+            })}
+        </div>
+    );
+};
+
+/** For a transfer: asks whether it is also a debt, and with whom. */
+const DebtFields = ({ form, isIncome }: { form: UseFormReturn<any>; isIncome: boolean }) => {
+    const addToDebts = !!form.watch('addToDebts');
+    return (
+        <div className="space-y-3 rounded-md border p-3">
+            <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="addToDebts" className="cursor-pointer space-y-1">
+                    <span className="block text-sm font-medium">Add this to Debts?</span>
+                    <span className="block text-xs font-normal text-muted-foreground">
+                        {isIncome ? 'You got this money from someone' : 'You gave this money to someone'}
+                    </span>
+                </Label>
+                <Switch
+                    id="addToDebts"
+                    checked={addToDebts}
+                    onCheckedChange={(checked) => {
+                        form.setValue('addToDebts', checked, { shouldDirty: true });
+                        if (!checked) form.setValue('debtPerson', '');
+                        form.clearErrors('debtPerson');
+                    }}
+                />
+            </div>
+            {addToDebts && <DebtPersonField form={form} isIncome={isIncome} />}
+        </div>
+    );
+};
+
+const DebtPersonField = ({ form, isIncome }: { form: UseFormReturn<any>; isIncome: boolean }) => {
+    const { user } = useUser();
+    const firestore = useFirestore();
+    const debtsQuery = useMemoFirebase(() => user ? query(collection(firestore, `users/${user.uid}/debts`), orderBy('date', 'desc')) : null, [user, firestore]);
+    const { data: debts, isLoading } = useCollection<Debt>(debtsQuery);
+    // People from the Debts screen, the latest first.
+    const people = useMemo(() => [...new Set((debts || []).map(debt => debt.personName))], [debts]);
+    const [isNewPerson, setIsNewPerson] = useState(false);
+    const label = isIncome ? 'From whom? *' : 'To whom? *';
+
+    if (isLoading) return <Skeleton className="h-14 w-full bg-foreground/10" />;
+
+    return (
+        <FormField control={form.control} name="debtPerson" render={({ field }) => (
+            <FormItem>
+                {isNewPerson || people.length === 0 ? (
+                    <>
+                        <FloatingLabelInput label={label} id="debtPerson" {...field} value={field.value ?? ''} autoFocus={isNewPerson} />
+                        {people.length > 0 && (
+                            <button type="button" className="text-xs font-medium text-primary" onClick={() => { setIsNewPerson(false); field.onChange(''); }}>
+                                Choose from the list
+                            </button>
+                        )}
+                    </>
+                ) : (
+                    <FloatingLabelSelect
+                        label={label}
+                        id="debtPerson"
+                        value={field.value || ''}
+                        onValueChange={(value) => {
+                            if (value === NEW_PERSON) {
+                                setIsNewPerson(true);
+                                field.onChange('');
+                            } else {
+                                field.onChange(value);
+                            }
+                        }}
+                    >
+                        <SelectItem value={NEW_PERSON} className="text-primary"><div className="flex items-center"><PlusCircle className="mr-2 h-4 w-4" />New person</div></SelectItem>
+                        {people.map(person => <SelectItem key={person} value={person}>{person}</SelectItem>)}
+                    </FloatingLabelSelect>
+                )}
+                <FormMessage />
+            </FormItem>
+        )} />
+    );
+};
+
+const TagCombobox = ({ field, tags, commonTags, onCreate, isRequired, isSuggesting }: { field: any, tags: Tag[], commonTags: Tag[], onCreate: (name: string) => void, isRequired: boolean, isSuggesting: boolean }) => {
     const inputRef = React.useRef<HTMLInputElement>(null);
     const suggestionsRef = React.useRef<HTMLDivElement>(null);
     const [open, setOpen] = useState(false);
@@ -302,24 +433,7 @@ const TagCombobox = ({ field, tags, commonTags, onQuickAdd, isRequired, isSugges
                     />
                 </div>
             </div>
-            {!inputValue && unselectedCommonTags.length > 0 && (
-                // Keys pressed here are for these buttons, not for the suggestion list.
-                <div className="mt-2 flex flex-wrap gap-1.5" onKeyDown={(e) => e.stopPropagation()}>
-                    {unselectedCommonTags.map(tag => (
-                        <button
-                            key={tag.id}
-                            type="button"
-                            // Leaves the focus where it is, so the keyboard neither opens nor closes.
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={(e) => { e.stopPropagation(); field.onChange([...(field.value || []), tag.id]); }}
-                            className="flex h-8 max-w-full items-center gap-1.5 rounded-full border bg-background px-3 text-xs font-medium hover:bg-accent"
-                        >
-                            {renderIcon(tag.icon, "h-3.5 w-3.5 flex-shrink-0")}
-                            <span className="truncate">{tag.name}</span>
-                        </button>
-                    ))}
-                </div>
-            )}
+            {!inputValue && <QuickPickButtons items={unselectedCommonTags} onPick={(id) => field.onChange([...(field.value || []), id])} />}
             <div className="relative mt-2" onClick={(e) => e.stopPropagation()}>
                 {open && (
                     <div ref={suggestionsRef} className="absolute w-full z-10 top-0 rounded-md border bg-popover text-popover-foreground shadow-md outline-none animate-in">
@@ -329,11 +443,14 @@ const TagCombobox = ({ field, tags, commonTags, onQuickAdd, isRequired, isSugges
                                     "p-2",
                                     tags.length > 10 ? 'grid grid-cols-2 gap-1' : 'flex flex-col gap-1'
                                 )}>
-                                    <QuickAddItemDialog type="Tag" onSave={onQuickAdd} onOpenChange={setOpen}>
-                                        <div className="flex items-center gap-2 p-2 text-sm text-primary cursor-pointer w-full hover:bg-accent rounded-sm">
-                                            <PlusCircle className="h-4 w-4" /> Create new tag
-                                        </div>
-                                    </QuickAddItemDialog>
+                                    <button
+                                        type="button"
+                                        onClick={() => { onCreate(inputValue.trim()); setInputValue(""); setOpen(false); }}
+                                        className="flex items-center gap-2 p-2 text-sm text-primary cursor-pointer w-full hover:bg-accent rounded-sm"
+                                    >
+                                        <PlusCircle className="h-4 w-4 flex-shrink-0" />
+                                        <span className="truncate">{inputValue.trim() ? `Create "${inputValue.trim()}"` : 'Create new tag'}</span>
+                                    </button>
                                     {filteredTags.map(tag => (
                                         <CommandItem
                                             key={tag.id}
@@ -387,14 +504,11 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
     const activeAccounts = useMemo(() => accounts?.filter(acc => acc.status === 'active' || acc.status === undefined) || [], [accounts]);
     const activeCategories = useMemo(() => categories?.filter(c => c.status === 'active' || c.status === undefined) || [], [categories]);
     const activeTags = useMemo(() => tags?.filter(t => t.status === 'active' || t.status === undefined) || [], [tags]);
-    const commonTags = useMemo(() => {
-        const uses = new Map<string, number>();
-        recentExpenses.forEach(expense => expense.tagIds?.forEach(tagId => uses.set(tagId, (uses.get(tagId) ?? 0) + 1)));
-        return activeTags
-            .filter(tag => uses.has(tag.id))
-            .sort((a, b) => uses.get(b.id)! - uses.get(a.id)!)
-            .slice(0, MAX_COMMON_TAGS);
-    }, [activeTags, recentExpenses]);
+    const commonTags = useMemo(() => mostUsed(activeTags, recentExpenses.flatMap(expense => expense.tagIds ?? [])), [activeTags, recentExpenses]);
+    const commonCategories = useMemo(
+        () => mostUsed(activeCategories, recentExpenses.filter(expense => expense.type === transactionType).map(expense => expense.categoryId)),
+        [activeCategories, recentExpenses, transactionType]
+    );
     
     const isAiSuggestionEnabled = userProfile?.dashboardSettings?.isAiSuggestionEnabled ?? true;
 
@@ -452,19 +566,42 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
     const fieldOrder = userProfile?.transactionFieldOrder || ['description', 'accountId', 'categoryId', 'tagIds'];
     let visibleFields = userProfile?.expenseFieldSettings?.visibleFields || ['description', 'accountId', 'categoryId', 'tagIds'];
 
-    const handleQuickAdd = async (type: 'Category' | 'Tag', name: string, icon: string): Promise<string | undefined> => {
+    const [quickAdd, setQuickAdd] = useState<{ type: QuickAddType; name: string; open: boolean }>({ type: 'Tag', name: '', open: false });
+
+    const selectItem = (type: QuickAddType, itemId: string) => {
+        if (type === 'Category') {
+            form.setValue('categoryId', itemId, { shouldValidate: true, shouldDirty: true });
+        } else {
+            form.setValue('tagIds', [...new Set([...(form.getValues('tagIds') || []), itemId])], { shouldValidate: true, shouldDirty: true });
+        }
+    };
+
+    const handleQuickAdd = async (type: QuickAddType, name: string, icon: string): Promise<string | undefined> => {
         if (!user || !firestore) return;
+
+        const isSameName = (item: Category | Tag) => item.name.toLowerCase() === name.toLowerCase();
+        const existing = (type === 'Category' ? activeCategories : activeTags).find(isSameName);
+        if (existing) {
+            selectItem(type, existing.id);
+            toast({ title: `${type} already exists`, description: `"${existing.name}" is selected.` });
+            return existing.id;
+        }
+        if ((type === 'Category' ? categories : tags).some(isSameName)) {
+            toast({ variant: 'destructive', title: `Duplicate ${type}`, description: `"${name}" is archived. Restore it in Profile to use it again.` });
+            return undefined;
+        }
+
         const ref = collection(firestore, `users/${user.uid}/${type === 'Category' ? 'categories' : 'tags'}`);
+        if (navigator.onLine === false) {
+            toast({ variant: 'destructive', title: "You're offline", description: `A new ${type.toLowerCase()} needs a connection. You can save the entry without it for now.` });
+            return undefined;
+        }
         try {
             const newDocRef = doc(ref);
             const docId = newDocRef.id;
             await setDocumentNonBlocking(newDocRef, { id: docId, name, icon, userId: user.uid, status: 'active' });
             toast({ title: `${type} Added` });
-            if (type === 'Category') form.setValue('categoryId', docId, { shouldValidate: true });
-            else {
-                const currentTagIds = form.getValues('tagIds') || [];
-                form.setValue('tagIds', [...currentTagIds, docId], { shouldValidate: true });
-            }
+            selectItem(type, docId);
             return docId;
         } catch (error) {
             toast({ variant: 'destructive', title: `Error Adding ${type}` });
@@ -496,23 +633,25 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
         categoryId: (
             <FormField key="categoryId" control={form.control} name="categoryId" render={({ field }) => (
                 <FormItem>
-                    <FloatingLabelSelect label={`Category${isCategoryRequired ? ' *' : ''}`} id="categoryId" onValueChange={field.onChange} value={field.value}>
-                        <QuickAddItemDialog type="Category" onSave={(name, icon) => handleQuickAdd('Category', name, icon)}>
-                            <div className="flex items-center gap-2 p-2 cursor-pointer hover:bg-accent rounded-md text-primary"><PlusCircle className="h-4 w-4" />Create new category</div>
-                        </QuickAddItemDialog>
+                    <FloatingLabelSelect label={`Category${isCategoryRequired ? ' *' : ''}`} id="categoryId" value={field.value} onValueChange={(value) => value === CREATE_CATEGORY ? setQuickAdd({ type: 'Category', name: '', open: true }) : field.onChange(value)}>
+                        <SelectItem value={CREATE_CATEGORY} className="text-primary"><div className="flex items-center"><PlusCircle className="mr-2 h-4 w-4" />Create new category</div></SelectItem>
                         <SelectItem value="__none__">No Category</SelectItem>
                         {activeCategories?.map(cat => (
                             <SelectItem key={cat.id} value={cat.id}><div className="flex items-center">{renderIcon(cat.icon)}{cat.name}</div></SelectItem>
                         ))}
                     </FloatingLabelSelect>
+                    <QuickPickButtons items={commonCategories.filter(category => category.id !== field.value)} onPick={field.onChange} />
                     <FormMessage />
+                    {!isEditMode && isTransferCategory(activeCategories.find(category => category.id === field.value)) && (
+                        <DebtFields form={form} isIncome={transactionType === 'income'} />
+                    )}
                 </FormItem>
             )} />
         ),
         tagIds: (
             <FormField key="tagIds" control={form.control} name="tagIds" render={({ field }) => (
                 <FormItem>
-                    <TagCombobox field={field} tags={activeTags} commonTags={commonTags} onQuickAdd={(name, icon) => handleQuickAdd('Tag', name, icon)} isRequired={isTagRequired} isSuggesting={isSuggesting} />
+                    <TagCombobox field={field} tags={activeTags} commonTags={commonTags} onCreate={(name) => setQuickAdd({ type: 'Tag', name, open: true })} isRequired={isTagRequired} isSuggesting={isSuggesting} />
                     <FormMessage />
                 </FormItem>
             )} />
@@ -534,10 +673,17 @@ function ExpenseForm({ form, onSubmit, id, accounts, categories, tags, recentExp
                     <FormItem><DateTimePicker field={field} /><FormMessage /></FormItem>
                 )} />
                 <FormField control={form.control} name="amount" render={({ field }) => (
-                    <FormItem><FloatingLabelInput label="Amount *" id="amount" type="number" {...field} value={field.value ?? ''} className={cn('font-bold', transactionType === 'expense' ? 'text-destructive' : 'text-green-600')} /><FormMessage /></FormItem>
+                    <FormItem><FloatingLabelInput label="Amount *" id="amount" type="number" inputMode="decimal" {...field} value={field.value ?? ''} className={cn('font-bold', transactionType === 'expense' ? 'text-destructive' : 'text-green-600')} /><FormMessage /></FormItem>
                 )} />
                 {fieldOrder.filter(f => visibleFields.includes(f)).map(fieldName => formFields[fieldName])}
             </form>
+            <QuickAddItemDialog
+                type={quickAdd.type}
+                initialName={quickAdd.name}
+                open={quickAdd.open}
+                onOpenChange={(open) => setQuickAdd(current => ({ ...current, open }))}
+                onSave={(name, icon) => handleQuickAdd(quickAdd.type, name, icon)}
+            />
         </Form>
     );
 }
@@ -547,7 +693,7 @@ export function AddExpenseDialog({ children, expenseToEdit, initialType, onSaveS
     const isOpen = externalOpen !== undefined ? externalOpen : internalOpen;
     const setOpen = externalOnOpenChange !== undefined ? externalOnOpenChange : setInternalOpen;
 
-    const { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts, categories, tags, recentExpenses } = useExpenseForm({ setOpen, expenseToEdit, initialType, open: isOpen, onSaveSuccess });
+    const { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts, categories, tags, recentExpenses, isDirty } = useExpenseForm({ setOpen, expenseToEdit, initialType, open: isOpen, onSaveSuccess });
 
     return (
         <Dialog open={isOpen} onOpenChange={setOpen}>
@@ -555,6 +701,8 @@ export function AddExpenseDialog({ children, expenseToEdit, initialType, onSaveS
             <DialogContent 
                 className="sm:max-w-md w-[calc(100%-2rem)] flex flex-col max-h-[90vh] rounded-[24px]" 
                 onOpenAutoFocus={(e) => e.preventDefault()}
+                // A stray tap next to the form must not throw away what was typed. Cancel and X still close it.
+                onInteractOutside={(e) => { if (isDirty) e.preventDefault(); }}
                 onClick={(e) => e.stopPropagation()}
                 onPointerDown={(e) => e.stopPropagation()}
             >
@@ -625,25 +773,57 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
     const recentExpensesQuery = useMemoFirebase(() => user && open ? query(collection(firestore, `users/${user.uid}/expenses`), orderBy('date', 'desc'), limit(RECENT_EXPENSES)) : null, [user, firestore, open]);
     const { data: recentExpenses } = useCollection<Expense>(recentExpensesQuery);
 
-    const expenseSchema = useMemo(() => createExpenseSchema(userProfile?.expenseFieldSettings), [userProfile?.expenseFieldSettings]);
+    const transferCategoryIds = useMemo(() => (categories || []).filter(isTransferCategory).map(category => category.id), [categories]);
+    const expenseSchema = useMemo(
+        () => createExpenseSchema(userProfile?.expenseFieldSettings, isEditMode ? [] : transferCategoryIds),
+        [userProfile?.expenseFieldSettings, isEditMode, transferCategoryIds]
+    );
     const getNewFormValues = useCallback((keepDate?: Date, keepAccount?: string) => ({
         type: initialType || 'expense', amount: undefined, date: keepDate || new Date(),
         accountId: keepAccount || userProfile?.expenseFieldSettings?.defaultAccountId || '',
-        categoryId: '', description: '', tagIds: [],
+        categoryId: '', description: '', tagIds: [], addToDebts: false, debtPerson: '',
     }), [initialType, userProfile]);
     
     const form = useForm<z.infer<typeof expenseSchema>>({ resolver: zodResolver(expenseSchema), defaultValues: getNewFormValues() });
     
+    const { isDirty } = form.formState;
+    const isDirtyRef = React.useRef(isDirty);
+    isDirtyRef.current = isDirty;
+    const wasOpen = React.useRef(false);
+    // Stays set after a save that closes the form, so a second tap while it closes can't save twice.
+    const isSubmitting = React.useRef(false);
+
     useEffect(() => {
+        const justOpened = open && !wasOpen.current;
+        wasOpen.current = open;
+        if (justOpened) {
+            isSubmitting.current = false;
+            setLoadingState('idle');
+        }
+        // The profile and the entry can update while the form is open. That must not undo what was typed.
+        if (open && !justOpened && isDirtyRef.current) {
+            const { accountId } = getNewFormValues();
+            if (!isEditMode && accountId && !form.getValues('accountId')) form.setValue('accountId', accountId);
+            return;
+        }
         if (open) {
             if (isEditMode && expenseToEdit) form.reset({ type: expenseToEdit.type, amount: expenseToEdit.amount, date: expenseToEdit.date, accountId: expenseToEdit.account?.id || '', categoryId: expenseToEdit.category?.id || '', description: expenseToEdit.description || '', tagIds: expenseToEdit.tags?.map(t => t.id) || [] });
             else form.reset(getNewFormValues());
         }
     }, [open, isEditMode, expenseToEdit, form, getNewFormValues]);
 
-    const handleTransactionSave = async (values: z.infer<typeof expenseSchema>, action: 'save' | 'saveAndNew') => {
+    // Firestore shows a write in the app at once and sends it when there is a connection, so the form
+    // doesn't wait for the server.
+    const sendInBackground = (batch: WriteBatch, uid: string, forget: () => void) => {
+        commitBatchNonBlocking(batch, `users/${uid}/expenses`)
+            .catch(() => toast({ variant: 'destructive', title: 'Not saved', description: 'The server did not accept the last change, so it was undone.' }))
+            .finally(forget);
+    };
+    const offlineNote = () => navigator.onLine === false ? "You're offline. It will sync when you're back online." : undefined;
+
+    const handleTransactionSave = (formValues: z.infer<typeof expenseSchema>) => {
+        const { addToDebts, debtPerson, ...values } = formValues;
         if (!firestore || !user || !categories || !accounts) return false;
-        setLoadingState(action);
         try {
             const batch = writeBatch(firestore);
             const expenseRef = isEditMode ? doc(firestore, `users/${user.uid}/expenses`, expenseToEdit!.id) : doc(collection(firestore, `users/${user.uid}/expenses`));
@@ -681,34 +861,62 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
             // If this new expense carries a tag linked to a shared space, mirror it
             // in as part of the same atomic batch. Create-only, one-way, point-in-time
             // — edits/deletes here don't propagate (see LinkTagToSharedSpaceDialog).
-            if (!isEditMode && values.type === 'expense') {
-                const linkedSpaceIds = getLinkedSpaceIds(values.tagIds, tags || []);
-                linkedSpaceIds.forEach((spaceId) => {
-                    addExpenseMirrorToBatch(batch, firestore, spaceId, {
-                        id: expenseRef.id,
-                        userId: user.uid,
-                        amount: values.amount,
-                        description: values.description,
-                        date: values.date,
-                    });
+            const linkedSpaceIds = !isEditMode && values.type === 'expense' ? getLinkedSpaceIds(values.tagIds, tags || []) : [];
+            linkedSpaceIds.forEach((spaceId) => {
+                addExpenseMirrorToBatch(batch, firestore, spaceId, {
+                    id: expenseRef.id,
+                    userId: user.uid,
+                    amount: values.amount,
+                    description: values.description,
+                    date: values.date,
                 });
-            }
+            });
 
-            await commitBatchNonBlocking(batch, `users/${user.uid}/expenses`);
-            toast({ title: isEditMode ? 'Transaction Updated' : 'Transaction Added' });
+            // Saved together with the entry, so there is never one without the other. Later edits or
+            // deletes of the entry leave the debt record alone.
+            const debt: NewDebt | undefined = !isEditMode && addToDebts && transferCategoryIds.includes(values.categoryId) ? {
+                personName: debtPerson.trim(),
+                type: values.type === 'income' ? 'borrowed' : 'lent',
+                amount: values.amount,
+                description: values.description,
+                date: values.date,
+            } : undefined;
+            if (debt) batch.set(doc(firestore, `users/${user.uid}/debts`, expenseRef.id), newDebtDocument(user.uid, expenseRef.id, debt));
+
+            const forget = rememberPendingExpense(user.uid, expenseRef.id, {
+                isNew: !isEditMode,
+                values: values as PendingExpenseValues,
+                ...(isEditMode ? {} : { linkedSpaceIds, debt }),
+            });
+            sendInBackground(batch, user.uid, forget);
+            toast({ title: isEditMode ? 'Transaction Updated' : 'Transaction Added', description: [debt && `Added to Debts: ${debt.personName}.`, offlineNote()].filter(Boolean).join(' ') || undefined });
             onSaveSuccess?.();
             return true;
         } catch (e) {
             toast({ variant: 'destructive', title: 'Error Saving' });
             return false;
-        } finally { setLoadingState('idle'); }
+        }
     }
 
-    const onFinalSubmit = form.handleSubmit(async (v) => { if (await handleTransactionSave(v, 'save')) setOpen(false); });
-    const onSaveAndNewSubmit = form.handleSubmit(async (v) => { if (await handleTransactionSave(v, 'saveAndNew')) form.reset(getNewFormValues(v.date, v.accountId)); });
+    const submitOnce = (action: 'save' | 'saveAndNew', onSaved: (values: z.infer<typeof expenseSchema>) => void) => async (e?: React.BaseSyntheticEvent) => {
+        e?.preventDefault();
+        if (isSubmitting.current) return;
+        isSubmitting.current = true;
+        let isClosing = false;
+        await form.handleSubmit((values) => {
+            if (!handleTransactionSave(values)) return;
+            isClosing = action === 'save';
+            if (isClosing) setLoadingState('save');
+            onSaved(values);
+        })(e);
+        if (!isClosing) isSubmitting.current = false;
+    };
+    const onFinalSubmit = submitOnce('save', () => setOpen(false));
+    const onSaveAndNewSubmit = submitOnce('saveAndNew', (v) => form.reset(getNewFormValues(v.date, v.accountId)));
     
-    const handleDelete = async () => {
-        if (!firestore || !user || !expenseToEdit || !accounts) return;
+    const handleDelete = () => {
+        if (!firestore || !user || !expenseToEdit || !accounts || isSubmitting.current) return;
+        isSubmitting.current = true;
         setLoadingState('delete');
         try {
             const batch = writeBatch(firestore);
@@ -717,13 +925,15 @@ function useExpenseForm({ setOpen, expenseToEdit, initialType, open, onSaveSucce
             if (expenseToEdit.account?.id) {
                 batch.update(doc(firestore, `users/${user.uid}/accounts`, expenseToEdit.account.id), { balance: increment(amountReversal) });
             }
-            await commitBatchNonBlocking(batch, `users/${user.uid}/expenses`);
+            sendInBackground(batch, user.uid, rememberPendingExpense(user.uid, expenseToEdit.id, { isNew: false, values: null }));
             setOpen(false);
             onSaveSuccess?.();
         } catch (e) {
             toast({ variant: 'destructive', title: 'Error Deleting Transaction' });
-        } finally { setLoadingState('idle'); }
+            isSubmitting.current = false;
+            setLoadingState('idle');
+        }
     }
 
-    return { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts: accounts || [], categories: categories || [], tags: tags || [], recentExpenses: recentExpenses || NO_EXPENSES };
+    return { form, onFinalSubmit, onSaveAndNewSubmit, handleDelete, loadingState, isEditMode, formId, accounts: accounts || [], categories: categories || [], tags: tags || [], recentExpenses: recentExpenses || NO_EXPENSES, isDirty };
 }

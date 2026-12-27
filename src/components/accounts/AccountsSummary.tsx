@@ -27,7 +27,8 @@ export function AccountsSummary({ accounts, isLoading, currency }: AccountsSumma
         const creditCards = activeAccounts.filter(a => a.type === 'credit_card');
         const totalLimit = creditCards.reduce((sum, a) => sum + (a.limit || 0), 0);
         const totalAvailable = creditCards.reduce((sum, a) => sum + a.balance, 0);
-        const totalUsed = Math.max(0, totalLimit - totalAvailable);
+        // Extra paid on one card doesn't pay for another
+        const totalUsed = creditCards.reduce((sum, a) => sum + Math.max(0, (a.limit || 0) - a.balance), 0);
         
         const utilization = totalLimit > 0 ? (totalUsed / totalLimit) * 100 : 0;
 

@@ -17,6 +17,7 @@ import { PageHeader } from "@/components/PageHeader";
 import Link from "next/link";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useToast } from "@/hooks/use-toast";
+import { forgetPendingExpenses } from "@/lib/pending-expenses";
 
 interface MonthlyExpensesClientProps {
     year: string;
@@ -204,6 +205,7 @@ export function MonthlyExpensesClient({ year, month }: MonthlyExpensesClientProp
                 batch.update(accountRef, { balance: increment(changeVal) });
             });
 
+            forgetPendingExpenses(user.uid, idsToDelete);
             await commitBatchNonBlocking(batch, `users/${user.uid}/expenses`);
             toast({
                 title: `${idsToDelete.length} Transaction(s) Deleted`,

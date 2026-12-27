@@ -4,13 +4,7 @@
 import { firebaseConfig } from '@/firebase/config';
 import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import { getAuth, Auth, browserLocalPersistence, setPersistence } from 'firebase/auth';
-import {
-  getFirestore,
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  Firestore,
-} from 'firebase/firestore';
+import { getFirestore, Firestore } from 'firebase/firestore';
 import { getStorage, FirebaseStorage } from 'firebase/storage';
 import { DependencyList, useMemo } from 'react';
 
@@ -21,23 +15,17 @@ export function initializeFirebase() {
   }
 
   let firebaseApp: FirebaseApp;
-  let firestore: Firestore;
   if (getApps().length) {
     firebaseApp = getApp();
-    firestore = getFirestore(firebaseApp);
   } else {
     firebaseApp = initializeApp(firebaseConfig);
-    // Keep Firestore data in IndexedDB, so a reload shows the last known data at once
-    // and only changes are fetched. This has to run before any getFirestore() call.
-    firestore = initializeFirestore(firebaseApp, {
-      localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
-    });
   }
 
   const auth = getAuth(firebaseApp);
   // Set persistence here
   setPersistence(auth, browserLocalPersistence);
 
+  const firestore = getFirestore(firebaseApp);
   const storage = getStorage(firebaseApp);
 
   return { firebaseApp, auth, firestore, storage };

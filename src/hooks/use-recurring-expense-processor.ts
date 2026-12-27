@@ -4,7 +4,7 @@ import { useEffect, useRef } from 'react';
 import {
   collection,
   doc,
-  getDocsFromServer,
+  getDocs,
   increment,
   query,
   serverTimestamp,
@@ -108,9 +108,7 @@ export function useRecurringExpenseProcessor(
           collection(firestore, `users/${uid}/recurringExpenses`),
           where('status', '==', 'active')
         );
-        // Must come from the server: getDocs() falls back to the device cache on a bad
-        // connection, and an outdated nextDueDate there would post the same expense twice.
-        const snapshot = await getDocsFromServer(dueQuery);
+        const snapshot = await getDocs(dueQuery);
         for (const docSnap of snapshot.docs) {
           const item = { ...(docSnap.data() as RecurringExpense), id: docSnap.id };
           await processRecurringItem(firestore, uid, item);
